@@ -4,8 +4,32 @@ const fs = require('node:fs');
 const os = require('node:os');
 const { pathToFileURL } = require('node:url');
 const { getBridge, assertEnabled } = require('./companion-bridge.cjs');
-let networkPromise, runtimePromise, panelWindow;
-let installed = false;
+let networkPromise, runtimePromise, panelWindow, activeRuntime;
+let installed = false, checkQueued = false;
+const HUB_TITLE_SCRIPT = `(()=>{const f=()=>{const cur=String(document.title||'');if(cur==='Antigravity (Lab)'||cur.endsWith(' - Antigravity (Lab)'))return;const base=cur.replace(/(?:^|\\s*-\\s*)(?:AGY Lab Fork|AGY Lab|Agy Lab|Antigravity Lab)$/,'').trim();const next=base?base+' - Antigravity (Lab)':'Antigravity (Lab)';if(next!==cur)document.title=next;};f();if(window.__labCompanionTitle||!document.head)return;window.__labCompanionTitle=true;new MutationObserver(f).observe(document.head,{childList:true,subtree:true,characterData:true});})()`;
+
+function triggerCheck() {
+  if (activeRuntime?.check) {
+    void Promise.resolve(activeRuntime.check()).catch(() => {});
+    return;
+  }
+  checkQueued = true;
+}
+
+function watchHubContents(contents) {
+  if (!contents || typeof contents.on !== 'function') return;
+  const onLoad = () => {
+    let url; try { url = new URL(contents.getURL()); } catch { return; }
+    let port; try { port = require('../languageServer').getLsPort(); } catch { return; }
+    if (!port || url.protocol !== 'https:' || url.hostname !== '127.0.0.1' || url.port !== String(port)) return;
+    triggerCheck();
+    // A title compatible with Powertools' unchanged Hub detection.
+    void Promise.resolve(contents.executeJavaScript(HUB_TITLE_SCRIPT))
+      .catch(error => console.warn('[native-companions title]', error.message));
+  };
+  contents.on('dom-ready', onLoad);
+  contents.on('did-finish-load', onLoad);
+}
 
 function readInitialSettings() {
   const file = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'settings.json');
@@ -40,9 +64,25 @@ async function start(bridge) {
     restart() { setTimeout(() => { app.relaunch({ execPath: process.execPath, args: network.relaunchArguments(process.argv.slice(1)) }); app.quit(); }, 800).unref(); },
     onStatus: message => console.log('[native-companions]', message),
   });
+  activeRuntime = runtime;
+  Promise.resolve(runtime.ready).catch(() => {}).finally(() => {
+    if (checkQueued && activeRuntime === runtime) {
+      checkQueued = false;
+      void Promise.resolve(runtime.check?.()).catch(() => {});
+    }
+  });
   const directory = path.join(bridge.profileDir, 'gemini', 'config');
   let watcher, closing = false;
-  const close = async () => { if (closing) return; closing = true; watcher?.close(); await runtime.close(); };
+  const close = async () => {
+    if (closing) return;
+    closing = true;
+    if (activeRuntime === runtime) {
+      activeRuntime = undefined;
+      checkQueued = false;
+    }
+    watcher?.close();
+    await runtime.close();
+  };
   if (fs.existsSync(directory)) watcher = fs.watch(directory, (_event, name) => {
     if (name && String(name) !== 'config.json') return;
     try { bridge.assertActive(); } catch (error) { console.warn('[native-companions]', error.message); void close(); }
@@ -71,7 +111,7 @@ function isBridgeConfigured(userData) {
 }
 function install() {
   if (installed) return; installed = true;
-  const { app, ipcMain } = require('electron');
+  const { app, ipcMain, webContents } = require('electron');
   // Do not enable debugging for ordinary Lab. Explicit bridge configuration opts in.
   if (!isBridgeConfigured(app.getPath('userData'))) return;
   process.env.AGY_POWERTOOLS_HOST_MODE = 'lab-api-v1';
@@ -83,16 +123,9 @@ function install() {
     bridge.assertActive();
     return bridge.companion.panel.request(method, route, input);
   });
-  app.on('web-contents-created', (_event, contents) => {
-    contents.on('did-finish-load', () => {
-      let url; try { url = new URL(contents.getURL()); } catch { return; }
-      const port = require('../languageServer').getLsPort();
-      if (!port || url.protocol !== 'https:' || url.hostname !== '127.0.0.1' || url.port !== String(port)) return;
-      // A title compatible with Powertools' unchanged Hub detection.
-      void contents.executeJavaScript(`(()=>{if(window.__labCompanionTitle)return;window.__labCompanionTitle=true;const f=()=>{if(!document.title.endsWith('Antigravity (Lab)'))document.title=document.title.replace(/(?: - )?(?:AGY Lab|Agy Lab|Antigravity Lab)$/,'')+' - Antigravity (Lab)';};f();new MutationObserver(f).observe(document.head,{childList:true,subtree:true,characterData:true});})()`).catch(error => console.warn('[native-companions title]', error.message));
-    });
-  });
+  for (const existing of webContents?.getAllWebContents?.() || []) watchHubContents(existing);
+  app.on('web-contents-created', (_event, contents) => watchHubContents(contents));
   app.once('ready', () => { runtimePromise = getBridge().then(bridge => bridge && start(bridge)); runtimePromise.catch(error => console.error('[native-companions]', error.message)); });
   app.once('before-quit', () => { void runtimePromise?.then(runtime => runtime?.close()).catch(() => {}); void getBridge().then(bridge => bridge?.registry.close()).catch(() => {}); });
 }
-module.exports = { install, openPanel, prepareNetwork, isBridgeConfigured };
+module.exports = { install, openPanel, prepareNetwork, isBridgeConfigured, watchHubContents };
