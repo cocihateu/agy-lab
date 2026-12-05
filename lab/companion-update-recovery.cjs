@@ -1,0 +1,62 @@
+'use strict';
+// Tiny v1 recovery protocol owned by Lab, so recovery remains available even
+// when promotion was interrupted while the Powertools directory was absent.
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+function identity(directory) {
+  if (!fs.existsSync(directory)) return null;
+  if (!fs.lstatSync(directory).isDirectory() || fs.lstatSync(directory).isSymbolicLink()) throw Error('Linked update directory');
+  const file = path.join(directory, 'plugin.json');
+  if (fs.lstatSync(file).isSymbolicLink()) throw Error('Linked plugin identity');
+  const metadata = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (metadata.name !== 'agy-powertools') throw Error('Update directory identity mismatch');
+  return metadata.version;
+}
+function verifyFiles(directory, files) {
+  if (!Array.isArray(files) || files.length > 2000) throw Error('Invalid pending file manifest');
+  const expected = new Map();
+  for (const file of files) {
+    if (typeof file.path !== 'string' || file.path.includes('\\') || file.path.split('/').some(p => !p || p === '.' || p === '..') || path.isAbsolute(file.path) || !/^[a-f0-9]{64}$/.test(file.sha256) || expected.has(file.path)) throw Error('Invalid update file record');
+    expected.set(file.path, file.sha256);
+  }
+  function walk(current, prefix = '') {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const name = prefix ? prefix + '/' + entry.name : entry.name;
+      const target = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) throw Error('Linked update file');
+      if (entry.isDirectory()) walk(target, name);
+      else if (entry.isFile()) {
+        if (expected.get(name) !== crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex')) throw Error('Promoted update checksum mismatch');
+        expected.delete(name);
+      } else throw Error('Unexpected update file type');
+    }
+  }
+  walk(directory);
+  if (expected.size) throw Error('Promoted update is incomplete');
+}
+function recoverCompanionUpdate({ pluginDir, dataDir }) {
+  const pending = path.join(dataDir, 'pending-native-update.json');
+  if (!fs.existsSync(pending)) return { recovered: false };
+  const stat = fs.lstatSync(pending);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) throw Error('Invalid pending update record');
+  const plan = JSON.parse(fs.readFileSync(pending, 'utf8'));
+  const root = path.resolve(pluginDir);
+  if (plan.format !== 1 || plan.pluginDir !== root) throw Error('Update target mismatch');
+  for (const [key, pattern] of [['stage', /^\.powertools-native-update-[a-f0-9-]{36}$/], ['backup', /^\.powertools-native-backup-[a-f0-9-]{36}$/]]) {
+    if (typeof plan[key] !== 'string' || path.dirname(plan[key]) !== path.dirname(root) || !pattern.test(path.basename(plan[key]))) throw Error('Update recovery path escaped plugin parent');
+  }
+  const current = identity(root);
+  if (current === null) {
+    if (identity(plan.backup) !== plan.oldVersion) throw Error('No matching previous installation to restore');
+    fs.renameSync(plan.backup, root);
+    return { recovered: true, action: 'restored-before-promotion' };
+  }
+  if (current === plan.version && identity(plan.backup) === plan.oldVersion && !fs.existsSync(plan.stage)) {
+    verifyFiles(root, plan.files);
+    fs.unlinkSync(pending);
+    return { recovered: true, action: 'completed-promotion' };
+  }
+  return { recovered: false };
+}
+module.exports = { recoverCompanionUpdate };

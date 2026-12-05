@@ -38,8 +38,10 @@ async function openBridge({ profileDir, loadModule = url => import(url) }) {
   assertEnabled(globalConfig, 'agy-powertools');
   assertEnabled(globalConfig, PLUGIN);
   const pluginsDir = path.join(profileDir, 'gemini', 'config', 'plugins');
+  for (const key of ['powertoolsDir', 'companionDir']) if (config[key] && !path.isAbsolute(config[key])) throw Error('Plugin directory overrides must be absolute');
   const powertoolsDir = path.resolve(config.powertoolsDir || path.join(pluginsDir, 'agy-powertools'));
   const companionDir = path.resolve(config.companionDir || path.join(pluginsDir, PLUGIN));
+  require('./companion-update-recovery.cjs').recoverCompanionUpdate({ pluginDir: powertoolsDir, dataDir: path.join(profileDir, 'powertools') });
   for (const [dir, name] of [[powertoolsDir, 'agy-powertools'], [companionDir, PLUGIN]]) {
     const manifest = readObject(moduleFile(dir, 'plugin.json'));
     if (manifest.name !== name || manifest.disabled === true) throw Error(`Unexpected or disabled plugin: ${name}`);

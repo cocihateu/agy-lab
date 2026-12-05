@@ -18,6 +18,9 @@ function readInitialSettings() {
 async function prepareNetwork(bridge) {
   networkPromise ??= (async () => {
     const { app, session } = require('electron');
+    // Ensure the independently launched companion Sidecar uses the same store as
+    // the in-process provider and settings window, including an explicit override.
+    process.env.AGY_NATIVE_MODELS_DATA_DIR = bridge.dataDir;
     const api = await import(pathToFileURL(path.join(bridge.powertoolsDir, 'api', 'network.mjs')).href);
     const network = api.prepareHostNetwork({ apiVersion: 1, dataDir: path.join(bridge.profileDir, 'powertools'), commandLine: app.commandLine, initialSettings: readInitialSettings() });
     await app.whenReady();
