@@ -30,6 +30,14 @@ function moduleFile(root, relative) {
   if (!fs.statSync(file).isFile()) throw Error('Extension entrypoint missing');
   return file;
 }
+function applyInstalledUpdate(powertoolsDir, dataDir) {
+  const file = moduleFile(powertoolsDir, 'api/host-update.cjs');
+  // Use CommonJS only for the old updater's promotion step. A dynamic import
+  // would cache its namespace by URL and keep the old updater alive after swap.
+  const key = require.resolve(file);
+  try { return require(key).applyPendingHostUpdate({ pluginDir: powertoolsDir, dataDir }); }
+  finally { delete require.cache[key]; }
+}
 async function openBridge({ profileDir, loadModule = url => import(url) }) {
   const config = readObject(path.join(profileDir, 'native-companions.json'));
   if (!config || config.enabled !== true) return null;
@@ -48,8 +56,7 @@ async function openBridge({ profileDir, loadModule = url => import(url) }) {
   }
   const dataDir = config.dataDir || path.join(profileDir, 'gemini', 'agy-lab', 'plugin_data', PLUGIN);
   if (!path.isAbsolute(dataDir)) throw Error('Companion dataDir must be absolute');
-  const updater = await loadModule(pathToFileURL(moduleFile(powertoolsDir, 'api/host-update.cjs')).href);
-  (updater.applyPendingHostUpdate || updater.default?.applyPendingHostUpdate)({ pluginDir: powertoolsDir, dataDir: path.join(profileDir, 'powertools') });
+  applyInstalledUpdate(powertoolsDir, path.join(profileDir, 'powertools'));
   const publicApi = await loadModule(pathToFileURL(moduleFile(powertoolsDir, 'api/native-providers.mjs')).href);
   const desktop = await loadModule(pathToFileURL(moduleFile(powertoolsDir, 'api/desktop-host.mjs')).href);
   if (publicApi.NATIVE_PROVIDER_API_VERSION !== 1 || typeof desktop.startDesktopHost !== 'function') throw Error('Installed Powertools does not support Native Provider API v1');
@@ -73,4 +80,4 @@ function getBridge() {
   if (!shared) shared = openBridge({ profileDir: require('electron').app.getPath('userData') });
   return shared;
 }
-module.exports = { getBridge, openBridge, assertEnabled };
+module.exports = { getBridge, openBridge, assertEnabled, applyInstalledUpdate };
