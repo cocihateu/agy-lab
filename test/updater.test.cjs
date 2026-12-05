@@ -7,7 +7,8 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { once } = require('node:events');
+const { EventEmitter, once } = require('node:events');
+const { PassThrough } = require('node:stream');
 const test = require('node:test');
 
 const core = require('../lab/update-core.cjs');
@@ -512,4 +513,142 @@ test('CLI updater checks, downloads verified zip, and updates an installed porta
   assert.equal(fs.readFileSync(path.join(cliDir, 'user-note.txt'), 'utf8'), 'keep-me');
   assert.equal(JSON.parse(fs.readFileSync(path.join(cliDir, 'install.json'), 'utf8')).labVersion, '0.10.0');
   assert.equal(cliUpdate.cachedUpdateNotice(dataDir, { labVersion: '0.10.0' }), null);
+});
+
+function trackProcessErrors(t) {
+  const errors = [];
+  const onUncaught = err => errors.push({ kind: 'uncaughtException', err });
+  const onUnhandled = err => errors.push({ kind: 'unhandledRejection', err });
+  process.prependListener('uncaughtException', onUncaught);
+  process.prependListener('unhandledRejection', onUnhandled);
+  t.after(() => {
+    process.removeListener('uncaughtException', onUncaught);
+    process.removeListener('unhandledRejection', onUnhandled);
+  });
+  return errors;
+}
+
+function createFakeNet(handler) {
+  return {
+    request({ method = 'GET', url, redirect = 'manual' }) {
+      const req = new EventEmitter();
+      req.headers = {};
+      req.setHeader = (k, v) => { req.headers[k] = v; };
+      req.aborted = false;
+      req.abort = () => { req.aborted = true; };
+      req.followRedirect = () => {};
+      req.end = () => handler(req, { method, url, redirect });
+      return req;
+    },
+  };
+}
+
+test('createElectronFetch discards 404 responses safely when AbortSignal.timeout later expires', async t => {
+  const keepAlive = setTimeout(() => {}, 5000);
+  t.after(() => clearTimeout(keepAlive));
+  const processErrors = trackProcessErrors(t);
+  const fetchImpl = swapMod.createElectronFetch(createFakeNet(req => {
+    queueMicrotask(() => {
+      const res = new PassThrough();
+      res.statusCode = 404;
+      res.headers = { 'content-type': 'application/json' };
+      req.emit('response', res);
+      res.end('{"message":"Not Found"}');
+    });
+  }));
+
+  await assert.rejects(
+    core.fetchLatestRelease({
+      fetchImpl,
+      manifestUrl: 'https://github.com/cocihateu/agy-lab/releases/latest/download/update-manifest.json',
+      apiUrl: 'https://api.github.com/repos/cocihateu/agy-lab/releases/latest',
+      signal: AbortSignal.timeout(80),
+    }),
+    /尚未发布 AGY Lab 版本（HTTP 404）/,
+  );
+
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.deepEqual(processErrors, []);
+});
+
+test('createElectronFetch handles stalled streams across unconsumed, json(), and downloadVerifiedFile() without uncaught errors', async t => {
+  const keepAlive = setTimeout(() => {}, 5000);
+  t.after(() => clearTimeout(keepAlive));
+  const processErrors = trackProcessErrors(t);
+  const dir = makeTempDir(t);
+  const activeResponses = [];
+  const fetchImpl = swapMod.createElectronFetch(createFakeNet(req => {
+    queueMicrotask(() => {
+      const res = new PassThrough();
+      res.statusCode = 200;
+      res.headers = { 'content-type': 'application/json' };
+      activeResponses.push(res);
+      req.emit('response', res);
+      res.write('{"partial":');
+    });
+  }));
+  t.after(() => {
+    for (const res of activeResponses) {
+      if (!res.destroyed) res.destroy();
+    }
+  });
+
+  // 1. Unconsumed response discarded while AbortSignal.timeout fires
+  const discarded = await fetchImpl('https://github.com/cocihateu/agy-lab/releases/latest', {
+    signal: AbortSignal.timeout(60),
+  });
+  assert.equal(discarded.status, 200);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(typeof discarded.body.cancel, 'function');
+
+  // 2. Active response.json() rejects with TimeoutError
+  const resForJson = await fetchImpl('https://github.com/cocihateu/agy-lab/releases/latest', {
+    signal: AbortSignal.timeout(60),
+  });
+  await assert.rejects(resForJson.json(), err => err?.name === 'TimeoutError');
+
+  // 3. Active downloadVerifiedFile() pipeline rejects cleanly and cleans temp files
+  const dest = path.join(dir, 'stalled.zip');
+  await assert.rejects(
+    core.downloadVerifiedFile('https://github.com/cocihateu/agy-lab/releases/download/v0.1.0/a.zip', dest, {
+      expectedSha256: 'a'.repeat(64),
+      fetchImpl,
+      signal: AbortSignal.timeout(60),
+    }),
+    err => err?.name === 'TimeoutError',
+  );
+  assert.equal(fs.readdirSync(dir).length, 0);
+
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.deepEqual(processErrors, []);
+});
+
+test('createElectronFetch propagates pre-read response stream errors to json() and pipeline() without leaking exceptions', async t => {
+  const processErrors = trackProcessErrors(t);
+  const dir = makeTempDir(t);
+  const fetchImpl = swapMod.createElectronFetch(createFakeNet(req => {
+    queueMicrotask(() => {
+      const res = new PassThrough();
+      res.statusCode = 200;
+      res.headers = { 'content-type': 'application/json' };
+      req.emit('response', res);
+      res.emit('error', new Error('upstream reset'));
+    });
+  }));
+
+  const resJson = await fetchImpl('https://github.com/cocihateu/agy-lab/releases/latest', {});
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await assert.rejects(resJson.json(), /upstream reset/);
+
+  const dest = path.join(dir, 'reset.zip');
+  await assert.rejects(
+    core.downloadVerifiedFile('https://github.com/cocihateu/agy-lab/releases/download/v0.1.0/a.zip', dest, {
+      expectedSha256: 'b'.repeat(64),
+      fetchImpl,
+    }),
+    /upstream reset/,
+  );
+
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(processErrors, []);
 });

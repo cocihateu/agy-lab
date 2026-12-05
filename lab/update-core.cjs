@@ -121,6 +121,15 @@ function combineSignal(signal, timeoutMs) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+async function cancelBody(response) {
+  const body = response?.body;
+  if (!body) return;
+  try {
+    if (typeof body.cancel === 'function') await body.cancel();
+    else if (typeof body.destroy === 'function') body.destroy();
+  } catch { /* ignore */ }
+}
+
 async function fetchWithAllowlist(url, {
   fetchImpl = fetch,
   headers = {},
@@ -143,7 +152,7 @@ async function fetchWithAllowlist(url, {
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location');
       if (!location) throw new Error(`更新服务器返回无效重定向（HTTP ${response.status}）。`);
-      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      await cancelBody(response);
       current = assertAllowedUrl(new URL(location, current).href, { allowedHosts, allowLoopback });
       continue;
     }
@@ -238,7 +247,10 @@ async function fetchLatestPrerelease({
     signal,
     allowLoopback,
   });
-  if (!response.ok) throw new Error(`检查预发布版本失败（HTTP ${response.status}）。`);
+  if (!response.ok) {
+    await cancelBody(response);
+    throw new Error(`检查预发布版本失败（HTTP ${response.status}）。`);
+  }
   const list = await response.json();
   if (!Array.isArray(list)) throw new Error('GitHub Releases 列表响应无效。');
   let best = null;
@@ -258,6 +270,7 @@ async function fetchLatestPrerelease({
       if (mRes.ok) {
         return { ...normalizeManifest(await mRes.json(), new URL(url).origin), prerelease: Boolean(best.prerelease) };
       }
+      await cancelBody(mRes);
     } catch (error) {
       if (signal?.aborted) throw error;
     }
@@ -287,6 +300,7 @@ async function fetchLatestRelease({
         const parsed = await response.json();
         return normalizeManifest(parsed, new URL(url).origin);
       }
+      await cancelBody(response);
       if (response.status !== 404) {
         manifestError = new Error(`读取更新清单失败（HTTP ${response.status}）。`);
       }
@@ -303,6 +317,10 @@ async function fetchLatestRelease({
     allowLoopback,
   });
   if (!response.ok) {
+    await cancelBody(response);
+    if (!manifestError && response.status === 404) {
+      throw new Error('当前 fork 仓库尚未发布 AGY Lab 版本（HTTP 404）。');
+    }
     throw manifestError ?? new Error(`检查更新失败（HTTP ${response.status}）。`);
   }
   return normalizeGithubRelease(await response.json());
@@ -324,6 +342,7 @@ async function downloadVerifiedFile(url, destination, {
     fetchImpl, signal: transferSignal, timeoutMs, allowedHosts, allowLoopback,
   });
   if (!response.ok || !response.body) {
+    await cancelBody(response);
     throw new Error(`下载更新包失败（HTTP ${response.status}）。`);
   }
   const totalHeader = Number.parseInt(response.headers.get('content-length') || '', 10);

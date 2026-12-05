@@ -266,15 +266,43 @@ function createElectronFetch(net) {
       const wrappedHeaders = makeHeaders(response.headers);
       // Buffer synchronously so data/end emitted before the caller awaits body/json is never lost.
       const body = new PassThrough();
+      let streamError = null;
+      let responseEnded = false;
+      const failBody = err => {
+        if (!streamError) streamError = err;
+        if (!body.destroyed) body.destroy(err);
+      };
+      // Prevent unhandled 'error' events when an unconsumed response body is aborted or errored.
+      body.on('error', err => {
+        if (!streamError) streamError = err;
+      });
       const onStreamAbort = () => {
+        if (responseEnded) return;
         try { request.abort(); } catch { /* ignore */ }
-        body.destroy(signal?.reason || new Error('请求已取消。'));
+        failBody(signal?.reason || new Error('请求已取消。'));
       };
       const detachAbort = () => signal?.removeEventListener('abort', onStreamAbort);
+      body.cancel = async () => {
+        detachAbort();
+        responseEnded = true;
+        try { request.abort(); } catch { /* ignore */ }
+        if (!body.destroyed) body.destroy();
+      };
       signal?.addEventListener('abort', onStreamAbort, { once: true });
       body.once('close', detachAbort);
       body.once('end', detachAbort);
-      response.on('error', err => body.destroy(err));
+      response.once('end', () => {
+        responseEnded = true;
+        detachAbort();
+      });
+      response.once('close', () => {
+        responseEnded = true;
+        detachAbort();
+      });
+      response.on('error', err => {
+        detachAbort();
+        failBody(err);
+      });
       response.pipe(body);
       finish(resolve)({
         ok: status >= 200 && status < 300,
@@ -282,6 +310,15 @@ function createElectronFetch(net) {
         headers: wrappedHeaders,
         body,
         json: () => new Promise((resJson, rejJson) => {
+          const initialError = streamError || body.errored;
+          if (initialError) {
+            rejJson(initialError);
+            return;
+          }
+          if (body.destroyed && !body.readableEnded) {
+            rejJson(new Error('响应流已关闭。'));
+            return;
+          }
           const chunks = [];
           body.on('data', chunk => chunks.push(chunk));
           body.on('end', () => {
