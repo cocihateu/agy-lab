@@ -200,7 +200,9 @@ def build(source, archive, checksums, output, installer=None, zh_project=None, l
     verified_electron_archive(archive, checksums)
     asar = find_asar()
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".agy-preview-build-", dir=output.parent) as temporary:
+    # Windows scanners can briefly retain extracted ASAR files after packaging.
+    # Cleanup errors must not hide a verified build or mask an earlier exception.
+    with tempfile.TemporaryDirectory(prefix=".agy-preview-build-", dir=output.parent, ignore_cleanup_errors=True) as temporary:
         scratch = Path(temporary)
         app_root = scratch / "app"
         version = identify_verified_source(source)
