@@ -435,6 +435,31 @@ def patch_error_backend(app_root):
     update_file(path, transform)
 
 
+def patch_conversation_service(app_root):
+    path = app_root / "dist" / "languageServer.js"
+
+    def transform(source):
+        source = replace_once(
+            source,
+            "function clearLsProcess() {",
+            "function clearLsProcess() {\n"
+            "    require('./lab/companion-desktop.cjs').setLocalConversationService(0, '');",
+            "language server conversation service clear",
+        )
+        return replace_once(
+            source,
+            "            const authMatch = AUTH_URL_PATTERN.exec(line);",
+            "            const labHttpMatch = /listening on \\w+ port at (\\d+) for HTTP\\b(?!S)/i.exec(line);\n"
+            "            if (!wsl && _lsProcess && labHttpMatch) {\n"
+            "                require('./lab/companion-desktop.cjs').setLocalConversationService(parseInt(labHttpMatch[1], 10), csrf);\n"
+            "            }\n"
+            "            const authMatch = AUTH_URL_PATTERN.exec(line);",
+            "language server HTTP conversation service port",
+        )
+
+    update_file(path, transform)
+
+
 def patch_wsl(app_root):
     path = app_root / "dist" / "wsl.js"
 
@@ -632,6 +657,7 @@ def install_lab(app_root, lab_dir, *, linux_desktop=False, ssh=True, wsl_nat=Fal
     patch_paths(app_root)
     patch_language_server(app_root, wsl_nat=wsl_nat)
     patch_error_backend(app_root)
+    patch_conversation_service(app_root)
     patch_wsl(app_root)
     patch_ssh(app_root, enabled=ssh)
     patch_menu(app_root)

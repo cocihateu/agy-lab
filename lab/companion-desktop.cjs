@@ -4,9 +4,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 const { pathToFileURL } = require('node:url');
 const { getBridge, assertEnabled } = require('./companion-bridge.cjs');
-let networkPromise, runtimePromise, panelWindow, activeRuntime;
+let networkPromise, runtimePromise, panelWindow, activeRuntime, localConversationService = null;
 let installed = false, checkQueued = false;
 const HUB_TITLE_SCRIPT = `(()=>{const f=()=>{const cur=String(document.title||'');if(cur==='Antigravity (Lab)'||cur.endsWith(' - Antigravity (Lab)'))return;const base=cur.replace(/(?:^|\\s*-\\s*)(?:AGY Lab Fork|AGY Lab|Agy Lab|Antigravity Lab)$/,'').trim();const next=base?base+' - Antigravity (Lab)':'Antigravity (Lab)';if(next!==cur)document.title=next;};f();if(window.__labCompanionTitle||!document.head)return;window.__labCompanionTitle=true;new MutationObserver(f).observe(document.head,{childList:true,subtree:true,characterData:true});})()`;
+
+function setLocalConversationService(port, csrfToken) {
+  const portNum = Number(port);
+  const token = typeof csrfToken === 'string' ? csrfToken.trim() : '';
+  const valid = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 && Boolean(token) && !/[\r\n\x00-\x1f\x7f]/.test(token);
+  localConversationService = valid ? { address: `127.0.0.1:${portNum}`, csrfToken: token } : null;
+  if (activeRuntime?.setConversationService) {
+    try { activeRuntime.setConversationService(localConversationService || {}); } catch {}
+  }
+}
 
 function triggerCheck() {
   if (activeRuntime?.check) {
@@ -45,6 +55,7 @@ async function prepareNetwork(bridge) {
     // Ensure the independently launched companion Sidecar uses the same store as
     // the in-process provider and settings window, including an explicit override.
     process.env.AGY_NATIVE_MODELS_DATA_DIR = bridge.dataDir;
+    process.env.AGY_POWERTOOLS_DATA_DIR = path.join(bridge.profileDir, 'powertools');
     const api = await import(pathToFileURL(path.join(bridge.powertoolsDir, 'api', 'network.mjs')).href);
     const network = api.prepareHostNetwork({ apiVersion: 1, dataDir: path.join(bridge.profileDir, 'powertools'), commandLine: app.commandLine, initialSettings: readInitialSettings() });
     await app.whenReady();
@@ -65,6 +76,9 @@ async function start(bridge) {
     onStatus: message => console.log('[native-companions]', message),
   });
   activeRuntime = runtime;
+  if (localConversationService) {
+    try { runtime.setConversationService?.(localConversationService); } catch {}
+  }
   Promise.resolve(runtime.ready).catch(() => {}).finally(() => {
     if (checkQueued && activeRuntime === runtime) {
       checkQueued = false;
@@ -128,4 +142,4 @@ function install() {
   app.once('ready', () => { runtimePromise = getBridge().then(bridge => bridge && start(bridge)); runtimePromise.catch(error => console.error('[native-companions]', error.message)); });
   app.once('before-quit', () => { void runtimePromise?.then(runtime => runtime?.close()).catch(() => {}); void getBridge().then(bridge => bridge?.registry.close()).catch(() => {}); });
 }
-module.exports = { install, openPanel, prepareNetwork, isBridgeConfigured, watchHubContents };
+module.exports = { install, openPanel, prepareNetwork, isBridgeConfigured, watchHubContents, setLocalConversationService };

@@ -213,3 +213,71 @@ test('injected title compatibility script normalizes AGY Lab Fork, empty, and se
 
   app.emit('before-quit');
 });
+
+test('setLocalConversationService buffers before startDesktopHost resolves, forwards live updates, clears safely, and handles older runtimes', async t => {
+  const prevPowertoolsDataDir = process.env.AGY_POWERTOOLS_DATA_DIR;
+  const prevModelsDataDir = process.env.AGY_NATIVE_MODELS_DATA_DIR;
+  t.after(() => {
+    if (prevPowertoolsDataDir === undefined) delete process.env.AGY_POWERTOOLS_DATA_DIR;
+    else process.env.AGY_POWERTOOLS_DATA_DIR = prevPowertoolsDataDir;
+    if (prevModelsDataDir === undefined) delete process.env.AGY_NATIVE_MODELS_DATA_DIR;
+    else process.env.AGY_NATIVE_MODELS_DATA_DIR = prevModelsDataDir;
+  });
+
+  const forwarded = [];
+  let resolveStart;
+  const startGate = new Promise(resolve => { resolveStart = resolve; });
+
+  const { mod, app, dir } = loadCompanionDesktop(t, {
+    lsPort: 54123,
+    startDesktopHost: async () => {
+      await startGate;
+      return {
+        ready: Promise.resolve(),
+        check() {},
+        setConversationService(cfg) { forwarded.push(cfg); },
+        async close() {},
+      };
+    },
+  });
+
+  mod.install();
+  // Fire before startDesktopHost resolves (simulates LS reporting HTTP port during startup).
+  mod.setLocalConversationService(49551, 'csrf-early');
+  assert.deepEqual(forwarded, []);
+
+  app.emit('ready');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(process.env.AGY_POWERTOOLS_DATA_DIR, path.join(dir, 'powertools'));
+  assert.equal(process.env.AGY_NATIVE_MODELS_DATA_DIR, path.join(dir, 'data'));
+
+  resolveStart();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(forwarded, [{ address: '127.0.0.1:49551', csrfToken: 'csrf-early' }]);
+
+  mod.setLocalConversationService(49552, 'csrf-restarted');
+  mod.setLocalConversationService(0, '');
+  mod.setLocalConversationService(99999, 'bad-port');
+  mod.setLocalConversationService(49553, 'bad\r\ntoken');
+  assert.deepEqual(forwarded, [
+    { address: '127.0.0.1:49551', csrfToken: 'csrf-early' },
+    { address: '127.0.0.1:49552', csrfToken: 'csrf-restarted' },
+    {},
+    {},
+    {},
+  ]);
+
+  app.emit('before-quit');
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  // Older Powertools runtime without setConversationService does not throw.
+  const older = loadCompanionDesktop(t, {
+    lsPort: 54124,
+    startDesktopHost: async () => ({ ready: Promise.resolve(), check() {}, async close() {} }),
+  });
+  older.mod.install();
+  older.app.emit('ready');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.doesNotThrow(() => older.mod.setLocalConversationService(49554, 'csrf-old'));
+  older.app.emit('before-quit');
+});
