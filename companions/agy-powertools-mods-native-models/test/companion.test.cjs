@@ -34,6 +34,44 @@ test('local tool calls round trip through API-only engine',async t=>{
  });
  assert.equal((await probeTools({baseUrl,model:'coder'},AbortSignal.timeout(5000))).ok,true);assert.equal(turn,2);
 });
+test('responses/chat discovery syncs service contextTokens automatically, replaces legacy service names, and clean UI omits chat/manual context',async t=>{
+ const dataDir=temp(t),encryption={seal:text=>({format:'test',value:Buffer.from(text).toString('base64')}),open:r=>Buffer.from(r.value,'base64').toString()};
+ // 1. Legacy "已保存服务 1" display name formats cleanly to host; new saved services default to host
+ const profileFile=path.join(dataDir,'profiles.json');
+ fs.writeFileSync(profileFile,JSON.stringify({version:1,selectedId:'p1',profiles:[{id:'p1',name:'已保存服务 1',baseUrl:'http://127.0.0.1:3425'}]}));
+ const store=createConnectionsStore({dataDir,encryption});
+ assert.equal(store.listSources().sources[0].name,'127.0.0.1:3425');
+ const createdSource=store.saveSource({baseUrl:'http://127.0.0.1:8080/v1'});
+ assert.equal(createdSource.name,'127.0.0.1:8080');
+
+ // 2. Model omitted contextTokens falls back to DEFAULT_CONTEXT_TOKENS (512000); /api/discover auto-syncs updated contextTokens from Magpie
+ store.saveDiscoveredModels({sourceId:'p1',models:[{id:'auto/no-ctx'}]});
+ assert.equal(store.listConnections()[0].contextTokens,512000);
+ assert.equal(store.describeConnections()[0].discoveredContextTokens,null);
+ const baseUrl=await server(t,async(req,res)=>{
+  if(req.url==='/v1/models'){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({data:[{id:'auto/no-ctx',context_window:1000000,supported_reasoning_efforts:['low','high']},{id:'auto/other',max_context_length:200000}]}));return;}
+  res.writeHead(404);res.end();
+ });
+ const magpieSource=store.saveSource({baseUrl});
+ store.saveDiscoveredModels({sourceId:magpieSource.id,models:[{id:'auto/no-ctx',contextTokens:500000}]});
+ const api=createApi({store});
+ assert.equal((await api('GET','/api/status')).version,'0.3.0');
+ const discovered=await api('POST','/api/discover',{sourceId:magpieSource.id});
+ assert.equal(discovered.syncedModels,1);
+ assert.equal(discovered.restartRequired,true);
+ const syncedRow=store.listConnections().find(item=>item.model==='auto/no-ctx'&&item.baseUrl===baseUrl);
+ assert.equal(syncedRow.contextTokens,1000000);
+ assert.deepEqual(syncedRow.reasoningEfforts,['low','high']);
+
+ // 3. Static checks on redesigned UI HTML/JS
+ const html=fs.readFileSync(path.join(__dirname,'../sidecars/native_models/ui.html'),'utf8');
+ const js=fs.readFileSync(path.join(__dirname,'../sidecars/native_models/ui.js'),'utf8');
+ assert.equal(html.includes('已保存服务'),false);
+ assert.equal(js.includes('测试对话'),false);
+ assert.equal(js.includes('上下文（K tokens）'),false);
+ assert.equal(js.includes('测试工具调用'),true);
+});
+
 test('Responses format and reasoning effort continue to work',async t=>{
  const baseUrl=await server(t,async(req,res)=>{assert.equal(req.url,'/v1/responses');const body=await json(req);assert.equal(body.reasoning.effort,'high');res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({type:'response.completed',response:{status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'OK'}]}]}})+'\n\n');});
  const chunks=[];await generate({connection:{baseUrl,model:'coder',wireApi:'responses'},request:{contents:[{role:'user',parts:[{text:'hi'}]}]},reasoningEffort:'high',signal:AbortSignal.timeout(5000),onChunk:value=>chunks.push(value)});assert.match(JSON.stringify(chunks),/OK/);

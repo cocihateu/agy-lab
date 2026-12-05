@@ -1,6 +1,6 @@
 {
   "name": "agy-powertools-mods-native-models",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Independent API-only native model companion for Powertools Native Provider API v1",
   "license": "MIT",

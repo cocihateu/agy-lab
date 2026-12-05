@@ -2,7 +2,7 @@
 'use strict';
 
 const { normalizeBaseUrl, clientHeaders } = require('./provider-wire.cjs');
-
+const { contextTokensOf } = require('./native-models.cjs');
 
 const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -12,10 +12,16 @@ function normalizeReasoningEfforts(value) {
 }
 
 // Services name the context size differently: ChatGPT and OpenAI use `context_window`,
-// OpenRouter `context_length`, LM Studio `max_context_length`.
+// OpenRouter `context_length`, LM Studio `max_context_length`, Gemini `input_token_limit`.
 function reportedContext(model) {
-  const value = model.context_window ?? model.context_length ?? model.max_context_length;
-  return Number.isInteger(value) && value > 0 ? { contextTokens: value } : {};
+  const raw =
+    model.context_window ??
+    model.context_length ??
+    model.max_context_length ??
+    model.input_token_limit ??
+    model.max_input_tokens;
+  const contextTokens = contextTokensOf(raw);
+  return contextTokens ? { contextTokens } : {};
 }
 
 async function discoverModels({ baseUrl, apiKey, authType }, signal) {
@@ -37,4 +43,4 @@ async function discoverModels({ baseUrl, apiKey, authType }, signal) {
   return [...models.values()].sort((left, right) => left.id.localeCompare(right.id, undefined, { numeric: true }));
 }
 
-module.exports = { REASONING_EFFORTS, discoverModels, normalizeReasoningEfforts };
+module.exports = { REASONING_EFFORTS, discoverModels, normalizeReasoningEfforts, reportedContext };

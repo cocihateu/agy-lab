@@ -21,7 +21,7 @@ function activate(api) {
   });
   api.registerNativeModelProvider({ extendCatalogue: route.rewriteCatalogue, generate: route.handle });
   api.registerSettingsPanel({
-    title: '第三方模型连接', entrypoint: 'sidecars/native_models/ui.html',
+    title: '第三方模型', entrypoint: 'sidecars/native_models/ui.html',
     request: createApi({ store }),
   });
 }

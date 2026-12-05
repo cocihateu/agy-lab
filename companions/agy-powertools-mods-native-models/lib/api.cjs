@@ -12,7 +12,7 @@ function createApi({ store = createConnectionsStore(), engines = { discoverModel
   return async function dispatch(method, route, body = {}) {
     try {
       if (method === 'GET' && route === '/api/connections') return { connections: store.describeConnections() };
-      if (method === 'GET' && route === '/api/status') return { ...store.describeConfiguration(), nativeHostRequired: true, version: '0.2.0', apiVersion: 1 };
+      if (method === 'GET' && route === '/api/status') return { ...store.describeConfiguration(), nativeHostRequired: true, version: '0.3.0', apiVersion: 1 };
       if (method === 'GET' && route === '/api/sources') return store.listSources();
       if (method !== 'POST') throw new Error('未知接口。');
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('请求参数无效。');
@@ -21,12 +21,20 @@ function createApi({ store = createConnectionsStore(), engines = { discoverModel
       if (route === '/api/discover') {
         const connection = body.sourceId ? store.getSourceConnection(body.sourceId) : body.connectionId ? store.getConnection(body.connectionId) : { baseUrl: body.baseUrl, apiKey: body.apiKey || '' };
         const models = await engines.discoverModels(connection, AbortSignal.timeout(20000));
-        if (body.sourceId) { store.selectSource(body.sourceId); return { models, sourceId: body.sourceId }; }
-        if (!body.connectionId) {
+        let sourceId = body.sourceId;
+        if (sourceId) {
+          store.selectSource(sourceId);
+        } else if (!body.connectionId) {
           const source = store.saveSource({ baseUrl: body.baseUrl, apiKey: body.apiKey || '', name: body.name });
-          return { models, sourceId: source.id };
+          sourceId = source.id;
         }
-        return { models };
+        const synced = store.syncDiscoveredMetadata?.({ sourceId, baseUrl: connection.baseUrl, models }) || { updatedCount: 0 };
+        return {
+          models,
+          ...(sourceId ? { sourceId } : {}),
+          syncedModels: synced.updatedCount,
+          ...(synced.updatedCount ? { restartRequired: true } : {})
+        };
       }
       if (route === '/api/save') return { saved: store.saveDiscoveredModels(body), restartRequired: true };
       if (route === '/api/update') return { connection: store.updateConnection(body), restartRequired: true };

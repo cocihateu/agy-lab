@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { pluginDataDir } = require('./paths.cjs');
 const { createProfilesStore } = require('./profiles.cjs');
+const { DEFAULT_CONTEXT_TOKENS } = require('./engine/native-models.cjs');
 const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MAX_BYTES = 2 * 1024 * 1024;
 
@@ -25,6 +26,11 @@ function contextSize(value) {
 function efforts(value) {
   if (!Array.isArray(value) || value.some(item => !EFFORTS.includes(item))) throw new Error('推理档位无效。');
   return EFFORTS.filter(item => value.includes(item));
+}
+function sameEfforts(a, b) {
+  const left = Array.isArray(a) ? a : [];
+  const right = Array.isArray(b) ? b : [];
+  return left.length === right.length && left.every((val, i) => val === right[i]);
 }
 function envName(value) {
   if (typeof value !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(value)) throw new Error('API Key 环境变量名无效。');
@@ -107,7 +113,7 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
   function routeRow(row) {
     return {
       id: row.id, model: row.model, label: row.label || row.model, baseUrl: connectionSource(row).baseUrl,
-      contextTokens: row.contextTokens || 128000, wireApi: row.wireApi || 'chat',
+      contextTokens: row.contextTokens || DEFAULT_CONTEXT_TOKENS, wireApi: row.wireApi || 'chat',
       orchestratorOnly: row.orchestratorOnly === true,
       ...(row.effortOverride !== undefined ? { effortOverride: [...row.effortOverride] } : {}),
       ...(row.reasoningEfforts?.length ? { reasoningEfforts: [...row.reasoningEfforts] } : {}),
@@ -117,9 +123,16 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
     const { baseUrl, ...result } = routeRow(row);
     const { effortsFor } = require('./engine/reasoning.cjs');
     const source = connectionSource(row);
-    return { ...result, ...(row.sourceId ? {sourceId:row.sourceId} : {}), hasKey: Boolean(source.key || source.apiKeyEnv),
-      efforts: effortsFor(routeRow(row)), customEfforts: row.effortOverride !== undefined,
-      wireApiChoosable: true };
+    return {
+      ...result,
+      ...(row.sourceId ? { sourceId: row.sourceId } : {}),
+      hasKey: Boolean(source.key || source.apiKeyEnv),
+      discoveredContextTokens: row.contextTokens || null,
+      contextFollowsService: true,
+      efforts: effortsFor(routeRow(row)),
+      customEfforts: row.effortOverride !== undefined,
+      wireApiChoosable: true
+    };
   }
   function find(rows, id) {
     const row = rows.find(item => item.id === id);
@@ -130,11 +143,11 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
   function describeConnections() { return read().map(publicRow); }
   function listSources() {
     const result = profiles.list();
-    const identity = row => JSON.stringify([row.baseUrl,row.apiKeyEnv || '',row.key || null]);
-    const mapping = new Map(result.sources.map(item => { const row=profiles.record(item.id); return [identity(row),row.id]; }));
-    if (read().some(row=>!row.sourceId && mapping.has(identity(row)))) mutate(rows=>{
+    const identity = row => JSON.stringify([row.baseUrl, row.apiKeyEnv || '', row.key || null]);
+    const mapping = new Map(result.sources.map(item => { const row = profiles.record(item.id); return [identity(row), row.id]; }));
+    if (read().some(row => !row.sourceId && mapping.has(identity(row)))) mutate(rows => {
       for (const row of rows) if (!row.sourceId && mapping.has(identity(row))) {
-        row.sourceId=mapping.get(identity(row)); delete row.key; delete row.apiKeyEnv;
+        row.sourceId = mapping.get(identity(row)); delete row.key; delete row.apiKeyEnv;
       }
     });
     return result;
@@ -163,31 +176,75 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
         const model = text(details?.id, '模型 ID');
         if (seen.has(model)) continue;
         seen.add(model);
-        let row = rows.find(item => item.baseUrl === baseUrl && item.model === model);
+        let row = rows.find(item =>
+          ((input.sourceId && item.sourceId === input.sourceId) || connectionSource(item).baseUrl === baseUrl) &&
+          item.model === model
+        );
         if (!row) { row = { id: randomUUID(), model, baseUrl, label: model, wireApi: 'chat' }; rows.push(row); }
         if (input.sourceId) row.sourceId = input.sourceId;
         if (input.label && input.models.length === 1) row.label = text(input.label, '模型名称');
-        if (key !== undefined) row.key = key;
-        if (apiKeyEnv !== undefined) { row.apiKeyEnv = apiKeyEnv; delete row.key; }
-        else if (key !== undefined) delete row.apiKeyEnv;
-        if (details.contextTokens && !row.contextTokens) row.contextTokens = contextSize(details.contextTokens);
+        if (key !== undefined && !row.sourceId) row.key = key;
+        if (apiKeyEnv !== undefined && !row.sourceId) { row.apiKeyEnv = apiKeyEnv; delete row.key; }
+        else if (key !== undefined && !row.sourceId) delete row.apiKeyEnv;
+        if (details.contextTokens) row.contextTokens = contextSize(details.contextTokens);
         if (details.reasoningEfforts?.length) row.reasoningEfforts = efforts(details.reasoningEfforts);
         saved.push(publicRow(row));
       }
       return saved;
     });
   }
+  function syncDiscoveredMetadata({ sourceId, baseUrl, models } = {}) {
+    if (!Array.isArray(models) || !models.length) return { updatedCount: 0 };
+    const normalizedBase = baseUrl ? endpoint(baseUrl) : (sourceId ? profiles.record(sourceId).baseUrl : '');
+    const byModel = new Map();
+    for (const details of models) {
+      if (details && typeof details.id === 'string' && details.id.trim()) byModel.set(details.id.trim(), details);
+    }
+    if (!byModel.size) return { updatedCount: 0 };
+    const existingRows = read();
+    let changed = 0;
+    for (const row of existingRows) {
+      const matchesSource = (sourceId && row.sourceId === sourceId) || (normalizedBase && connectionSource(row).baseUrl === normalizedBase);
+      if (!matchesSource) continue;
+      const details = byModel.get(row.model);
+      if (!details) continue;
+      if (details.contextTokens && contextSize(details.contextTokens) !== row.contextTokens) { changed++; continue; }
+      if (details.reasoningEfforts?.length && !sameEfforts(efforts(details.reasoningEfforts), row.reasoningEfforts)) changed++;
+    }
+    if (!changed) return { updatedCount: 0 };
+    return mutate(rows => {
+      let updatedCount = 0;
+      for (const row of rows) {
+        const matchesSource = (sourceId && row.sourceId === sourceId) || (normalizedBase && connectionSource(row).baseUrl === normalizedBase);
+        if (!matchesSource) continue;
+        const details = byModel.get(row.model);
+        if (!details) continue;
+        let rowChanged = false;
+        if (details.contextTokens) {
+          const nextContext = contextSize(details.contextTokens);
+          if (row.contextTokens !== nextContext) { row.contextTokens = nextContext; rowChanged = true; }
+        }
+        if (details.reasoningEfforts?.length) {
+          const nextEfforts = efforts(details.reasoningEfforts);
+          if (!sameEfforts(nextEfforts, row.reasoningEfforts)) { row.reasoningEfforts = nextEfforts; rowChanged = true; }
+        }
+        if (rowChanged) updatedCount++;
+      }
+      return { updatedCount };
+    });
+  }
   function updateConnection(input) {
     return mutate(rows => {
       const row = find(rows, input?.id);
       if (input.label !== undefined) row.label = text(input.label, '模型名称');
-      if (input.contextTokens !== undefined) row.contextTokens = contextSize(input.contextTokens);
+      if (input.contextTokens === null) delete row.contextTokens;
+      else if (input.contextTokens !== undefined) row.contextTokens = contextSize(input.contextTokens);
       if (input.effortOverride !== undefined) {
         if (input.effortOverride === null) delete row.effortOverride;
         else row.effortOverride = efforts(input.effortOverride);
       }
       if (input.wireApi !== undefined) {
-        if (!['chat','responses'].includes(input.wireApi)) throw new Error('接口格式无效。');
+        if (!['chat', 'responses'].includes(input.wireApi)) throw new Error('接口格式无效。');
         row.wireApi = input.wireApi;
       }
       if (input.orchestratorOnly !== undefined) {
@@ -200,9 +257,11 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
   function removeConnection(id) {
     return mutate(rows => { const index = rows.findIndex(item => item.id === id); if (index >= 0) rows.splice(index, 1); return { removed: index >= 0 }; });
   }
-  return { listConnections, describeConnections, getConnection, resolveConnection: getConnection,
-    saveDiscoveredModels, updateConnection, removeConnection,
+  return {
+    listConnections, describeConnections, getConnection, resolveConnection: getConnection,
+    saveDiscoveredModels, syncDiscoveredMetadata, updateConnection, removeConnection,
     listSources, saveSource: profiles.save, selectSource: profiles.select, getSourceConnection: profiles.resolve,
-    describeConfiguration: () => ({ configured: read().length > 0, count: read().length, dataDir }) };
+    describeConfiguration: () => ({ configured: read().length > 0, count: read().length, dataDir })
+  };
 }
 module.exports = { createConnectionsStore };

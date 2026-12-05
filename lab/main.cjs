@@ -230,17 +230,45 @@ const menuHandlers = {
   CheckForUpdates: () => require('./updater-desktop.cjs').handleMenuClick(),
 };
 
+const { isBridgeConfigured, openPanel: openCompanionPanel } = require('./companion-desktop.cjs');
+const { buildLabMenuItems } = require('./companion-menu.cjs');
+
+function selectHistoryMode(nextMode) {
+  try {
+    const userData = app.getPath('userData');
+    const previous = history.readMode(userData);
+    history.writeMode(userData, nextMode);
+    if (previous !== nextMode) {
+      dialog.showMessageBox({
+        type: 'info',
+        title: '对话记录与项目',
+        message: nextMode === 'shared' ? '已切换为与原版同步，重启后生效' : '已切换为与原版独立，重启后生效',
+        detail: nextMode === 'shared'
+          ? '重启 Lab 后将与原版 Antigravity 共用对话记录与项目列表；请勿同时运行两个客户端。'
+          : '重启 Lab 后将恢复使用 Lab 独立的对话记录与项目列表，不改动原版数据。',
+      }).catch(() => {});
+    }
+  } catch (error) {
+    dialog.showErrorBox('无法切换对话记录设置', error.message);
+  }
+}
+
 function labMenuItems() {
-  const items = menuActions.map(({ actionId, menuId, label }) => ({ id: menuId, label, click: menuHandlers[actionId] }));
-  if (fs.existsSync(path.join(app.getPath('userData'), 'native-companions.json'))) items.push({
-    id: 'agy-lab-native-companions', label: '伴生模型连接…',
-    click: () => require('./companion-desktop.cjs').openPanel().catch(error => dialog.showErrorBox('伴生扩展未就绪', error.message)),
+  const userData = app.getPath('userData');
+  let historyMode = 'separate';
+  try { historyMode = history.readMode(userData); } catch {}
+  return buildLabMenuItems({
+    companionEnabled: isBridgeConfigured(userData),
+    menuActions,
+    menuHandlers,
+    openCompanionPanel: () => openCompanionPanel().catch(error => dialog.showErrorBox('伴生扩展未就绪', error.message)),
+    historyMode,
+    onSelectHistoryMode: selectHistoryMode,
   });
-  return items;
 }
 
 function addModelMenu(menu) {
-  if (menu.getMenuItemById('agy-lab-connections')) return;
+  if (menu.getMenuItemById('agy-lab-connections') || menu.getMenuItemById('agy-lab-native-companions')) return;
   const submenu = menu.items[0]?.submenu;
   if (!submenu) return;
   labMenuItems().forEach((item, index) => {
