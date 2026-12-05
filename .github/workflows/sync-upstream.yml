@@ -1,0 +1,72 @@
+name: Sync Lab upstream with companion compatibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: lab-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'cocihateu/agy-lab'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          path: agy-lab
+      - uses: actions/checkout@v4
+        with:
+          repository: cocihateu/agy-powertools
+          ref: ${{ vars.POWERTOOLS_NATIVE_REF || 'feat/native-companion-api' }}
+          path: agy-powertools
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Merge reviewed upstream
+        working-directory: agy-lab
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/Fanch-hui/agy-lab.git
+          git fetch upstream main
+          if ! git merge --no-edit upstream/main; then
+            echo '### Lab merge conflict — no existing branch was overwritten' >> "$GITHUB_STEP_SUMMARY"
+            git diff --name-only --diff-filter=U >> "$GITHUB_STEP_SUMMARY"
+            git merge --abort
+            exit 1
+          fi
+      - name: Validate host and independently packaged companion
+        working-directory: agy-lab
+        run: |
+          npm test
+          python3 -m unittest discover -s test -p 'test_*.py'
+          npm --prefix companions/agy-powertools-mods-native-models test
+          npm --prefix companions/agy-powertools-mods-native-models run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-upstream-companion-candidate-${{ github.run_id }}
+          path: agy-lab/companions/agy-powertools-mods-native-models/dist/*
+          retention-days: 14
+      - uses: peter-evans/create-pull-request@v7
+        with:
+          path: agy-lab
+          branch: sync/upstream-main
+          title: 'Sync Lab upstream while retaining independent companion bridge'
+          body: |
+            Merges Fanch-hui/agy-lab main after full Linux tests and the cross-package companion contract pass.
+            Lab host/Antigravity version changes can still need manual runtime verification. No client is automatically installed or restarted.
+          commit-message: 'chore: sync Lab upstream with companion compatibility'
+          delete-branch: true

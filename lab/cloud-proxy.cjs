@@ -203,11 +203,11 @@ function expectProbe() {
 // `external` optionally serves generations for external models and extends the catalogue:
 // { matches(model), handle(envelope, response), rewriteCatalogue(catalogue),
 //   rewriteExperiments?(document, fetchCatalogue) }.
-async function startCloudProxy({ upstream, inventoryFile, external }) {
+async function startCloudProxy({ upstream, inventoryFile, external, agent: suppliedAgent }) {
   const upstreamUrl = new URL(upstream);
   if (upstreamUrl.pathname !== '/' || upstreamUrl.search) throw new Error('Cloud endpoint must be an origin');
   const inventory = new Inventory(inventoryFile);
-  const agent = new (upstreamUrl.protocol === 'https:' ? https : http).Agent({ keepAlive: true });
+  const agent = suppliedAgent || new (upstreamUrl.protocol === 'https:' ? https : http).Agent({ keepAlive: true });
   const context = { upstream: upstreamUrl, agent, inventory };
   const externalGenerations = new Map();
 
@@ -274,7 +274,11 @@ async function startCloudProxy({ upstream, inventoryFile, external }) {
       response.end(JSON.stringify({ error: { code: 403, message: 'Only local language servers may use this proxy' } }));
       return undefined;
     }
-    return handle(request, response);
+    return handle(request, response).catch(error => {
+      if (response.headersSent) response.destroy();
+      else { response.writeHead(503, { 'content-type': 'application/json' }); response.end(JSON.stringify({ error: { code: 503, message: 'Local model route unavailable; review companion configuration.' } })); }
+      console.error('[native-route]', error.message);
+    });
   });
   // Generation responses are long-lived streams.
   server.requestTimeout = 0;

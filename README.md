@@ -1,3 +1,4 @@
+> **本 fork 的独立伴生桥接**：可选从独立安装目录加载 Powertools Native Provider API v1 和模型伴生插件，二者均不编译进 Lab。首次需要本 fork 的宿主构建；后续兼容插件更新无需重打宿主。详见 [桥接安装与更新](docs/NATIVE_COMPANIONS.md)。
 # AGY Lab
 
 简体中文 | [English](README.en.md)

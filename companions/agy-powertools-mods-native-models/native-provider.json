@@ -1,0 +1,7 @@
+{
+  "id": "agy-powertools-mods-native-models",
+  "apiVersion": 1,
+  "protocol": "gemini-cloud-code-json-v1",
+  "modelPrefix": "agy-ext-",
+  "entrypoint": "native-provider.cjs"
+}

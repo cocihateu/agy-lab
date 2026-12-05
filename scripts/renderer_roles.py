@@ -124,7 +124,12 @@ def patch_sends(source):
 
 
 def patch_source(source):
-    source = replace_one(source, ROLE_FILTER, r"\1", "Orchestrator role filter")
+    # Preserve upstream role restrictions for official models. Only local variants
+    # supplied by the explicit companion may extend both native roles.
+    source = replace_one(source, ROLE_FILTER,
+        lambda m: m[0].split("return ", 1)[0] + m[1] + "&&(d.has(f.modelId.replace(" +
+        re.search(r"replace\(([^,]+),", m[0])[1] + ",\"\"))||f.modelId.startsWith(\"agy-ext-\"))",
+        "local Orchestrator model extension")
     source = patch_picks(source)
     source = patch_role_resolution(source)
     return patch_sends(source)

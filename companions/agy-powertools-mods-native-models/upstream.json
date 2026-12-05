@@ -1,0 +1,33 @@
+{
+  "repository": "https://github.com/cocihateu/agy-lab",
+  "revision": "62cbd919e8b0a5f1b0b5b559d2dc6b6fe0728ce6",
+  "version": "0.9.6",
+  "modules": [
+    "canonical-json",
+    "cloud-inventory",
+    "cloud-proxy",
+    "desktop-signatures",
+    "error-report",
+    "http-body",
+    "json-file",
+    "model-provider-error",
+    "native-models",
+    "native-route",
+    "native-signatures",
+    "prefix-shape",
+    "provider-stream",
+    "provider-usage",
+    "provider-wire",
+    "provider",
+    "reasoning",
+    "responses-output",
+    "responses",
+    "unoffered-tools",
+    "prompt-stability",
+    "prompt-history",
+    "model-discovery",
+    "tool-probe",
+    "orchestrator-roles",
+    "chat-probe"
+  ]
+}

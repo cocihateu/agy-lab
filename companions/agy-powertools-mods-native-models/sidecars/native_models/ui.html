@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'">
+<title>原生第三方模型</title>
+<link rel="stylesheet" href="ui.css">
+<script defer src="ui.js"></script>
+</head>
+<body data-agy-ext-root="native-models">
+<main class="ptmod-nm-main">
+<header><h1>第三方模型</h1><span class="ptmod-nm-muted">API 连接</span></header>
+<p class="ptmod-nm-note">此独立伴生插件通过 Powertools Native Provider API v1 提供模型。原生选择器与 Orchestrator 需要启用 Lab 宿主桥接。</p>
+<section aria-labelledby="models-heading"><h2 id="models-heading">已添加的模型</h2><div id="models" class="ptmod-nm-card"></div></section>
+<details id="setup"><summary>添加模型</summary>
+<form id="add-form" class="ptmod-nm-card">
+<label>已保存服务<select id="source"><option value="">添加新连接</option></select></label>
+<label>连接名称<input id="source-name" type="text" autocomplete="off" maxlength="100" placeholder="可选，例如 Magpie"></label>
+<label>接口根地址<input id="base-url" type="url" required autocomplete="off" aria-describedby="endpoint-note"></label>
+<p id="endpoint-note" class="ptmod-nm-muted">填写本地 Magpie 的 OpenAI 兼容接口根地址；地址不会附在模型名称后。</p>
+<label>API Key<input id="api-key" type="password" autocomplete="off" placeholder="本机模型可留空"></label>
+<p id="saved-key" class="ptmod-nm-muted">地址和 Key 会保存在本机；已有连接的 Key 留空时保留原值。</p>
+<div class="ptmod-nm-actions"><button id="discover" type="submit">获取模型</button><button id="save-source" type="button">保存连接</button></div>
+<div id="discovery" hidden>
+<label>搜索模型<input id="filter" type="search" autocomplete="off"></label>
+<div id="choices"></div>
+<button id="save" type="button" disabled>添加所选模型</button>
+</div>
+</form>
+</details>
+<p id="status" role="status" aria-live="polite"></p>
+<p id="restart" class="ptmod-nm-note" hidden>模型目录或推理档位已更改。完成当前任务后重启配套宿主，原生选择器和 Orchestrator 才会更新。</p>
+</main>
+</body>
+</html>

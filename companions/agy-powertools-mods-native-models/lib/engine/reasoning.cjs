@@ -1,0 +1,82 @@
+// Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
+'use strict';
+
+const STANDARD = ['low', 'medium', 'high'];
+const EXTENDED = [...STANDARD, 'xhigh'];
+const MAXIMUM = [...EXTENDED, 'max'];
+
+// Levels each vendor documents for `reasoning_effort` on Chat Completions (checked 2026-11-28).
+// Only real levels are listed, not the aliases a vendor maps onto them. Claude's OpenAI
+// endpoint ignores the parameter, and models older than these take no levels.
+const VENDOR_EFFORTS = [
+  [/^glm-5\.[34]/, ['low', 'high', 'max']],
+  [/^glm-5\.2/, ['none', 'high', 'max']],
+  [/^deepseek-(flash|v4)/, ['none', 'low', 'high', 'max']],
+  [/^kimi-k3/, ['low', 'high', 'max']],
+  [/^qwen4-max/, ['none', 'low', 'high', 'xhigh']],
+  [/^qwen3\.8-/, ['none', 'low', 'medium', 'xhigh']],
+  [/^doubao-seed-(2-1|evolving)/, ['minimal', ...STANDARD]],
+  [/^minimax-m3\.1-flash/, MAXIMUM],
+  [/^grok-4\.[67]/, EXTENDED],
+  [/^grok-4\.5/, STANDARD],
+  [/^gemini-4-(neon|hydrogen)/, EXTENDED],
+  [/^gemini-4-(carbon|argon)/, STANDARD],
+  [/^gemini-3(\.\d+)?-flash/, ['minimal', ...STANDARD]],
+  [/^gemini-2\.5-flash/, ['none', ...STANDARD]],
+  [/^gemini-2\.5-pro/, STANDARD],
+];
+
+// The standard OpenAI model list does not include reasoning capabilities, so levels are
+// recognised by model name. Aggregators prefix the vendor (`zai/glm-5.3`) and vary the case.
+function knownEfforts(model) {
+  const name = model.toLowerCase().split('/').pop();
+  switch (name.replace(/-\d{4}-\d{2}-\d{2}$/, '')) {
+    case 'gpt-6.2-astra':
+    case 'gpt-6.2-sol':
+    case 'gpt-6.1-sol':
+    case 'gpt-6-astra': return MAXIMUM;
+    case 'gpt-6.1-terra':
+    case 'gpt-6-sol':
+    case 'gpt-6-luna':
+    case 'gpt-5.6':
+    case 'gpt-5.6-sol':
+    case 'gpt-5.6-terra':
+    case 'gpt-5.6-luna': return ['none', ...MAXIMUM];
+    case 'gpt-5.5':
+    case 'gpt-5.4':
+    case 'gpt-5.2': return ['none', ...EXTENDED];
+    case 'gpt-5':
+    case 'gpt-5-mini':
+    case 'gpt-5-nano': return ['minimal', ...STANDARD];
+    case 'o3':
+    case 'o3-mini':
+    case 'o4-mini': return STANDARD;
+    default: return VENDOR_EFFORTS.find(([pattern]) => pattern.test(name))?.[1] ?? [];
+  }
+}
+
+// The user's own choice wins (an empty list means the plain model), then the levels the
+// service reported, then the ones known for the model name.
+function effortsFor(connection) {
+  return connection.effortOverride ?? connection.reasoningEfforts ?? knownEfforts(connection.model);
+}
+
+const OPENAI_ORIGIN = 'https://api.openai.com';
+
+function isOfficialOpenAI(connection) {
+  return new URL(connection.baseUrl).origin === OPENAI_ORIGIN;
+}
+
+// The subscription only speaks Responses and the official API picks its format per request,
+// so only other compatible providers let the user choose.
+function wireApiChoosable(connection) {
+  return !isOfficialOpenAI(connection);
+}
+
+function usesResponses(connection, request, effort) {
+  if (!isOfficialOpenAI(connection)) return connection.wireApi === 'responses';
+  return knownEfforts(connection.model).length > 0 &&
+    (effort !== undefined || request.tools?.length > 0);
+}
+
+module.exports = { effortsFor, usesResponses, isOfficialOpenAI, wireApiChoosable };
