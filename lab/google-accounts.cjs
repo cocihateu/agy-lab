@@ -396,6 +396,21 @@ function createGoogleAccounts({ storageFile, encryption, slot, restartWith, refr
       return { email, current: false };
     });
   }
+  async function reloadActive(email) {
+    return mutation(async () => {
+      const { data, current } = await sync();
+      const targetEmail = typeof email === 'string' && email.trim() ? email.trim() : current;
+      if (!targetEmail) throw new Error('当前没有已登录的 Google 账号。');
+      const target = findTarget(data, targetEmail);
+      await restartWith(async () => {
+        // Preserve credentials renewed by the language server just before it stopped.
+        const latest = await sync();
+        const fresh = latest.data.accounts.find(row => sameEmail(row.email, target.email)) || target;
+        await slot.write(fresh.value);
+      });
+      return listNow();
+    });
+  }
   async function remove(email) {
     return mutation(async () => {
       const { data, slotEmail } = await sync();
@@ -410,7 +425,7 @@ function createGoogleAccounts({ storageFile, encryption, slot, restartWith, refr
       return listNow();
     });
   }
-  return { list, switchTo, prepareAdd, restore, remove, renewSavedAccounts, onRenewalChange };
+  return { list, switchTo, prepareAdd, restore, remove, reloadActive, renewSavedAccounts, onRenewalChange };
 }
 
 let singleton;
@@ -426,7 +441,7 @@ function defaults() {
     if (!slot) {
       const unsupported = async () => { throw new Error('此平台暂不支持切换 Google 账号。'); };
       singleton = { list: async () => ({ supported: false, accounts: [] }),
-        switchTo: unsupported, prepareAdd: unsupported, restore: unsupported, remove: unsupported,
+        switchTo: unsupported, prepareAdd: unsupported, restore: unsupported, remove: unsupported, reloadActive: unsupported,
         renewSavedAccounts: async () => {}, onRenewalChange: () => () => {} };
     } else {
       const { app, safeStorage } = require('electron');
@@ -439,7 +454,7 @@ function defaults() {
   return singleton;
 }
 module.exports = { createGoogleAccounts, onRenewalChange: listener => defaults().onRenewalChange(listener),
-  ...Object.fromEntries(['list', 'switchTo', 'prepareAdd', 'restore', 'remove', 'renewSavedAccounts'].map(key => [key, (...args) => {
+  ...Object.fromEntries(['list', 'switchTo', 'prepareAdd', 'restore', 'remove', 'reloadActive', 'renewSavedAccounts'].map(key => [key, (...args) => {
     if (process.platform === 'win32' && require('./wsl.cjs').isActive()) {
       if (key === 'list') return Promise.resolve({ supported: false, accounts: [] });
       if (key === 'renewSavedAccounts') return Promise.resolve();

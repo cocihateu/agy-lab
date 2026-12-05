@@ -13,6 +13,7 @@ test('a Linux slot without Secret Service reports unsupported without touching s
   slot.read = async () => { assert.fail('unavailable slots must not be read'); };
   assert.deepEqual(await accounts.list(), { supported: false, accounts: [] });
   await assert.rejects(accounts.prepareAdd(), /Secret Service.*暂不支持/);
+  await assert.rejects(accounts.reloadActive(), /Secret Service.*暂不支持/);
   assert.equal(restart.count, 0);
   assert.equal(fs.existsSync(storageFile), false);
   slot.isAvailable = async () => true;
@@ -419,7 +420,7 @@ test('the default Windows manager checks WSL status on every call', async t => {
   assert.deepEqual(await defaults.list(), { supported: true, accounts: [] });
   active = true;
   assert.deepEqual(await defaults.list(), { supported: false, accounts: [] });
-  for (const action of [() => defaults.switchTo('a'), () => defaults.prepareAdd(), () => defaults.restore({}), () => defaults.remove('a')]) {
+  for (const action of [() => defaults.switchTo('a'), () => defaults.prepareAdd(), () => defaults.restore({}), () => defaults.remove('a'), () => defaults.reloadActive()]) {
     await assert.rejects(action(), { message: 'WSL 工作区暂不支持切换 Google 账号。' });
   }
   active = false;
@@ -727,4 +728,143 @@ test('restores in native JSON format for a Windows-style slot', async t => {
   assert.equal(stored().accounts[0].value, JSON.stringify(profile));
   await accounts.switchTo('saved@example.test');
   assert.equal(slot.value, JSON.stringify(profile));
+});
+
+
+test('reloadActive defaults to the current login and preserves its freshest native credentials', async t => {
+  const { accounts, slot, restart, stored } = fixture(t, { refresh: () => assert.fail('reload must not renew or rotate accounts') });
+  slot.value = value('current@example.test', 'old-token');
+  const gate = Promise.withResolvers();
+  restart.gate = gate.promise;
+  const reloading = accounts.reloadActive();
+  // The restart gate opens only after the initial sync has captured the target.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(restart.count, 1);
+  const freshest = value('current@example.test', 'new-native-token');
+  slot.value = freshest;
+  gate.resolve();
+  assert.deepEqual(await reloading, { supported: true, accounts: [{ email: 'current@example.test', current: true }] });
+  assert.equal(slot.value, freshest);
+  assert.equal(stored().accounts[0].value, freshest);
+  assert.equal(slot.writes, 1);
+  assert.equal(slot.removals, 0);
+});
+
+test('reloadActive accepts a trimmed case-insensitive saved target and writes its latest stored credentials', async t => {
+  const { accounts, slot, seedStore, stored, restart } = fixture(t, { refresh: () => assert.fail('reload must not renew') });
+  const current = value('current@example.test', 'native-current');
+  const target = value('target@example.test', 'old-target');
+  seedStore({ accounts: [{ email: 'target@example.test', value: target }] });
+  slot.value = current;
+  const gate = Promise.withResolvers();
+  restart.gate = gate.promise;
+  const reloading = accounts.reloadActive('  TARGET@example.test  ');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(restart.count, 1);
+  const latest = stored();
+  const freshest = value('target@example.test', 'fresh-target');
+  latest.accounts.find(row => row.email === 'target@example.test').value = freshest;
+  seedStore(latest);
+  gate.resolve();
+  assert.deepEqual(await reloading, { supported: true, accounts: [
+    { email: 'target@example.test', current: true }, { email: 'current@example.test', current: false },
+  ] });
+  assert.equal(slot.value, freshest);
+  assert.equal(stored().accounts.find(row => row.email === 'current@example.test').value, current);
+});
+
+test('reloadActive treats blank or non-string targets as the current login', async t => {
+  const { accounts, slot, restart } = fixture(t);
+  slot.value = value('current@example.test');
+  for (const target of ['', '  ', null, 123]) {
+    assert.equal((await accounts.reloadActive(target)).accounts[0].current, true);
+  }
+  assert.equal(restart.count, 4);
+  assert.equal(slot.writes, 4);
+});
+
+test('reloadActive rejects missing current or saved targets before restarting', async t => {
+  const { accounts, slot, restart, seedStore } = fixture(t);
+  seedStore({ accounts: [{ email: 'saved@example.test', value: value('saved@example.test') }] });
+  await assert.rejects(accounts.reloadActive(), { message: '当前没有已登录的 Google 账号。' });
+  slot.value = encoded({ token: null, id_token_email: 'signed-out@example.test' });
+  await assert.rejects(accounts.reloadActive(), { message: '当前没有已登录的 Google 账号。' });
+  slot.value = legacy('incomplete@example.test', 'incomplete').value;
+  await assert.rejects(accounts.reloadActive(), { message: '当前没有已登录的 Google 账号。' });
+  await assert.rejects(accounts.reloadActive('missing@example.test'), { message: '该 Google 账号已移除。' });
+  assert.equal(restart.count, 0);
+  assert.equal(slot.writes, 0);
+});
+
+test('reloadActive serializes lists and rejects concurrent account mutations', async t => {
+  const { accounts, slot, restart } = fixture(t);
+  slot.value = value('current@example.test');
+  const gate = Promise.withResolvers();
+  restart.gate = gate.promise;
+  const reloading = accounts.reloadActive();
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(accounts.reloadActive(), /正在切换 Google 账号/);
+  await assert.rejects(accounts.remove('current@example.test'), /正在切换 Google 账号/);
+  await assert.rejects(accounts.switchTo('current@example.test'), /正在切换 Google 账号/);
+  let listed = false;
+  const listing = accounts.list().then(result => { listed = true; return result; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(listed, false);
+  gate.resolve();
+  await reloading;
+  assert.equal((await listing).accounts[0].current, true);
+  assert.equal(restart.count, 1);
+});
+
+test('reloadActive propagates restart and slot errors and releases its mutation guard', async t => {
+  const { accounts, slot, restart } = fixture(t);
+  slot.value = value('current@example.test');
+  const restartError = new Error('restart failed');
+  restart.gate = Promise.reject(restartError);
+  await assert.rejects(accounts.reloadActive(), error => error === restartError);
+  assert.equal(slot.writes, 0);
+  restart.gate = undefined;
+  const write = slot.write;
+  const slotError = new Error('slot write failed');
+  slot.write = async () => { throw slotError; };
+  await assert.rejects(accounts.reloadActive(), error => error === slotError);
+  slot.write = write;
+  await accounts.reloadActive();
+  assert.equal(slot.writes, 1);
+  assert.equal(restart.count, 3);
+});
+
+test('reloadActive refuses malformed credentials or corrupt storage without modifying them', async t => {
+  const { accounts, slot, seedStore, storageFile, restart } = fixture(t);
+  seedStore({ accounts: [{ email: 'saved@example.test', value: value('saved@example.test') }] });
+  const originalStore = fs.readFileSync(storageFile, 'utf8');
+  slot.value = 'malformed';
+  await assert.rejects(accounts.reloadActive('saved@example.test'), /无法识别 Lab/);
+  assert.equal(fs.readFileSync(storageFile, 'utf8'), originalStore);
+  slot.value = value('saved@example.test');
+  fs.writeFileSync(storageFile, 'corrupt');
+  await assert.rejects(accounts.reloadActive(), /无法读取已保存/);
+  assert.equal(fs.readFileSync(storageFile, 'utf8'), 'corrupt');
+  assert.equal(slot.writes, 0);
+  assert.equal(restart.count, 0);
+});
+
+test('reloadActive has an unsupported default on platforms without a credential slot', async t => {
+  const Module = require('node:module');
+  const modulePath = require.resolve('../lab/google-accounts.cjs');
+  const originalCache = require.cache[modulePath];
+  const originalLoad = Module._load;
+  t.after(() => {
+    Module._load = originalLoad;
+    require.cache[modulePath] = originalCache;
+  });
+  delete require.cache[modulePath];
+  Module._load = function(request, ...args) {
+    if (request === './google-credential-slot.cjs') return { labSlot: () => undefined };
+    if (request === './wsl.cjs') return { isActive: () => false };
+    return originalLoad.call(this, request, ...args);
+  };
+  const defaults = require(modulePath);
+  assert.deepEqual(await defaults.list(), { supported: false, accounts: [] });
+  await assert.rejects(defaults.reloadActive(), { message: '此平台暂不支持切换 Google 账号。' });
 });

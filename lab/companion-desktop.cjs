@@ -74,6 +74,14 @@ async function start(bridge) {
     appDataDir: path.join(bridge.profileDir, 'gemini', 'agy-lab'), dataDir: path.join(bridge.profileDir, 'powertools'),
     restart() { setTimeout(() => { app.relaunch({ execPath: process.execPath, args: network.relaunchArguments(process.argv.slice(1)) }); app.quit(); }, 800).unref(); },
     onStatus: message => console.log('[native-companions]', message),
+    ...(bridge.desktop.hostCapabilities?.accounts === true && {
+      accounts: {
+        list: (...args) => require('./google-accounts.cjs').list(...args),
+        switchTo: (...args) => require('./google-accounts.cjs').switchTo(...args),
+        remove: (...args) => require('./google-accounts.cjs').remove(...args),
+        reloadActive: (...args) => require('./google-accounts.cjs').reloadActive(...args),
+      },
+    }),
   });
   activeRuntime = runtime;
   if (localConversationService) {

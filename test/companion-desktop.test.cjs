@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function loadCompanionDesktop(t, { lsPort = 54321, startDesktopHost, profileDir } = {}) {
+function loadCompanionDesktop(t, { lsPort = 54321, startDesktopHost, profileDir, hostCapabilities, accounts } = {}) {
   const dir = profileDir || fs.mkdtempSync(path.join(os.tmpdir(), 'lab-companion-desktop-'));
   if (!profileDir) {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -34,7 +34,7 @@ function loadCompanionDesktop(t, { lsPort = 54321, startDesktopHost, profileDir 
     registry: { async close() {} },
     companion: {},
     assertActive() {},
-    desktop: { startDesktopHost },
+    desktop: { startDesktopHost, ...(hostCapabilities !== undefined && { hostCapabilities }) },
   };
 
   const targetPath = require.resolve('../lab/companion-desktop.cjs');
@@ -44,6 +44,10 @@ function loadCompanionDesktop(t, { lsPort = 54321, startDesktopHost, profileDir 
   Module._load = function (request, parent, isMain) {
     if (request === 'electron') return fakeElectron;
     if (request === '../languageServer') return { getLsPort: () => lsPort };
+    if (request === './google-accounts.cjs') {
+      assert.ok(accounts, 'older runtimes must not load the account manager');
+      return accounts;
+    }
     if (request === './companion-bridge.cjs') {
       return {
         async getBridge() { return fakeBridge; },
@@ -280,4 +284,63 @@ test('setLocalConversationService buffers before startDesktopHost resolves, forw
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.doesNotThrow(() => older.mod.setLocalConversationService(49554, 'csrf-old'));
   older.app.emit('before-quit');
+});
+
+
+test('account-capable desktop hosts receive only the supported account adapters and forward results and errors', async t => {
+  const calls = [];
+  const result = { supported: true, accounts: [{ email: 'saved@example.test', current: true }] };
+  const failure = new Error('account action failed');
+  const accounts = Object.fromEntries(['list', 'switchTo', 'remove', 'reloadActive'].map(method => [method, async (...args) => {
+    calls.push([method, ...args]);
+    if (args[0] === 'failure') throw failure;
+    return result;
+  }]));
+  let options;
+  const started = Promise.withResolvers();
+  const { mod, app } = loadCompanionDesktop(t, {
+    hostCapabilities: { accounts: true }, accounts,
+    startDesktopHost: async input => {
+      options = input;
+      started.resolve();
+      return { ready: Promise.resolve(), async close() {} };
+    },
+  });
+  mod.install();
+  app.emit('ready');
+  await started.promise;
+  assert.deepEqual(Object.keys(options.accounts), ['list', 'switchTo', 'remove', 'reloadActive']);
+  assert.equal(await options.accounts.list(), result);
+  assert.equal(await options.accounts.switchTo('saved@example.test'), result);
+  assert.equal(await options.accounts.remove('saved@example.test'), result);
+  assert.equal(await options.accounts.reloadActive(), result);
+  assert.equal(await options.accounts.reloadActive('saved@example.test'), result);
+  await assert.rejects(options.accounts.reloadActive('failure'), error => error === failure);
+  assert.deepEqual(calls, [
+    ['list'], ['switchTo', 'saved@example.test'], ['remove', 'saved@example.test'],
+    ['reloadActive'], ['reloadActive', 'saved@example.test'], ['reloadActive', 'failure'],
+  ]);
+  app.emit('before-quit');
+});
+
+test('desktop hosts without the explicit accounts capability omit account adapters', async t => {
+  for (const hostCapabilities of [undefined, null, {}, { accounts: false }, { accounts: 'true' }]) {
+    await t.test(JSON.stringify(hostCapabilities) || 'older runtime', async t => {
+      let options;
+      const started = Promise.withResolvers();
+      const { mod, app } = loadCompanionDesktop(t, {
+        hostCapabilities,
+        startDesktopHost: async input => {
+          options = input;
+          started.resolve();
+          return { ready: Promise.resolve(), async close() {} };
+        },
+      });
+      mod.install();
+      app.emit('ready');
+      await started.promise;
+      assert.equal(Object.hasOwn(options, 'accounts'), false);
+      app.emit('before-quit');
+    });
+  }
 });
