@@ -544,6 +544,8 @@ function createFakeNet(handler) {
 }
 
 test('createElectronFetch discards 404 responses safely when AbortSignal.timeout later expires', async t => {
+  const keepAlive = setTimeout(() => {}, 5000);
+  t.after(() => clearTimeout(keepAlive));
   const processErrors = trackProcessErrors(t);
   const fetchImpl = swapMod.createElectronFetch(createFakeNet(req => {
     queueMicrotask(() => {
@@ -570,6 +572,8 @@ test('createElectronFetch discards 404 responses safely when AbortSignal.timeout
 });
 
 test('createElectronFetch handles stalled streams across unconsumed, json(), and downloadVerifiedFile() without uncaught errors', async t => {
+  const keepAlive = setTimeout(() => {}, 5000);
+  t.after(() => clearTimeout(keepAlive));
   const processErrors = trackProcessErrors(t);
   const dir = makeTempDir(t);
   const activeResponses = [];
