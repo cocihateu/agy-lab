@@ -1,5 +1,6 @@
 'use strict';
 
+require('./companion-desktop.cjs').install();
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const fs = require('node:fs');
@@ -230,7 +231,12 @@ const menuHandlers = {
 };
 
 function labMenuItems() {
-  return menuActions.map(({ actionId, menuId, label }) => ({ id: menuId, label, click: menuHandlers[actionId] }));
+  const items = menuActions.map(({ actionId, menuId, label }) => ({ id: menuId, label, click: menuHandlers[actionId] }));
+  if (fs.existsSync(path.join(app.getPath('userData'), 'native-companions.json'))) items.push({
+    id: 'agy-lab-native-companions', label: '伴生模型连接…',
+    click: () => require('./companion-desktop.cjs').openPanel().catch(error => dialog.showErrorBox('伴生扩展未就绪', error.message)),
+  });
+  return items;
 }
 
 function addModelMenu(menu) {

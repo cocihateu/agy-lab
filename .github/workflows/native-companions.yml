@@ -1,0 +1,74 @@
+name: Native companion contract and artifacts
+
+on:
+  push:
+    branches: [main, feat/native-companion-api]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: agy-lab
+      - uses: actions/checkout@v4
+        with:
+          repository: cocihateu/agy-powertools
+          ref: ${{ vars.POWERTOOLS_NATIVE_REF || 'feat/native-companion-api' }}
+          path: agy-powertools
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Powertools public API tests
+        working-directory: agy-powertools
+        run: node --test tests/native-provider-api.test.mjs
+      - name: Independent companion tests
+        working-directory: agy-lab/companions/agy-powertools-mods-native-models
+        run: npm test
+      - name: Cross-package routing contract
+        working-directory: agy-lab
+        run: node --test test/native-companion-contract.test.cjs
+      - name: Compile Lab source
+        working-directory: agy-lab
+        run: python -m compileall -q scripts
+      - name: Full Lab tests (upstream Linux suite)
+        if: runner.os == 'Linux'
+        working-directory: agy-lab
+        run: |
+          npm test
+          python3 -m unittest discover -s test -p 'test_*.py'
+      - name: Package independent companion
+        working-directory: agy-lab/companions/agy-powertools-mods-native-models
+        run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-companion-${{ runner.os }}-${{ github.sha }}
+          path: agy-lab/companions/agy-powertools-mods-native-models/dist/*
+          retention-days: 14
+  lab-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Export standalone Lab build source
+        run: |
+          mkdir -p dist
+          git archive --format=zip --prefix=agy-lab/ HEAD -o dist/agy-lab-companion-source.zip
+          sha256sum dist/agy-lab-companion-source.zip > dist/agy-lab-companion-source.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-companion-build-source-${{ github.sha }}
+          path: dist/*
+          retention-days: 14

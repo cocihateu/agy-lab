@@ -7,6 +7,7 @@ const { disableAicodeRouting } = require('./orchestrator-roles.cjs');
 
 let shared;
 let skippedByConnection = new Map();
+const { getBridge } = require('./companion-bridge.cjs');
 
 function skippedModelLabels(connectionId) {
   return skippedByConnection.get(connectionId)?.map(variant => variant.label);
@@ -45,9 +46,16 @@ function nativeRoute() {
 
 // The proxy in front of `officialEndpoint`, started once per process.
 function sharedProxy(officialEndpoint) {
-  shared ??= startCloudProxy({
-    upstream: officialEndpoint, inventoryFile: inventoryPath(), external: nativeRoute(),
-  }).catch(error => {
+  shared ??= (async () => {
+    const bridge = await getBridge();
+    if (!bridge) return startCloudProxy({ upstream: officialEndpoint, inventoryFile: inventoryPath(), external: nativeRoute() });
+    const network = await require('./companion-desktop.cjs').prepareNetwork(bridge);
+    return startCloudProxy({
+      upstream: officialEndpoint, inventoryFile: inventoryPath(),
+      external: { ...bridge.route, rewriteExperiments: disableAicodeRouting },
+      agent: network.createCloudAgent(officialEndpoint),
+    });
+  })().catch(error => {
     shared = undefined;
     throw error;
   });

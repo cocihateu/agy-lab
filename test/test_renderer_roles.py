@@ -66,8 +66,9 @@ def run_renderer(source, scenario):
 
 
 class RendererRolesTest(unittest.TestCase):
-    def test_both_roles_offer_the_same_eligible_models(self):
+    def test_local_models_extend_each_original_role_allowlist(self):
         result = run_renderer(patch_source(NATIVE_PICKER + NATIVE_REQUEST), """
+            roles.orchestrators=['planner'];roles.executors=['executor'];
             const options = [
                 {modelId: 'planner-high'}, {modelId: 'executor'}, {modelId: 'chat-only'},
                 {modelId: 'agy-ext-local'}, {modelId: 'disabled', disabled: true},
@@ -77,12 +78,12 @@ class RendererRolesTest(unittest.TestCase):
             console.log(JSON.stringify(['orchestrator','executor'].map(role =>
                 choices(options,role,roles).map(option=>option.modelId))));
         """)
-        expected = ["planner-high", "executor", "chat-only", "agy-ext-local"]
-        self.assertEqual(result, [expected, expected])
+        self.assertEqual(result, [["planner-high", "agy-ext-local"], ["executor", "agy-ext-local"]])
 
     def test_issue_20_from_explicit_pick_to_user_message(self):
         source = NATIVE_PICKER + NATIVE_REQUEST
         scenario = """
+            roles.orchestrators=['525','532'];roles.executors=['1202','1205'];
             choose(525);
             const pin=current, initial=send();
             source.serverUserConfigReceived=false;prefs={};

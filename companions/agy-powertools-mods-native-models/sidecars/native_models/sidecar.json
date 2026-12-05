@@ -1,0 +1,11 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "on-failure",
+  "env": { "NODE_USE_ENV_PROXY": "0" },
+  "display_name": "原生第三方模型",
+  "description": "管理本地 API 模型；原生选择器和 Orchestrator 需要配套 Lab 宿主。",
+  "has_web_ui": true,
+  "agent_permissions": { "allows_user_interactions": false },
+  "ui_config": { "display_name": "原生第三方模型", "views": [{ "path": "/", "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "title": "原生第三方模型" }] }
+}

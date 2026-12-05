@@ -1,0 +1,13 @@
+{
+  "name": "agy-powertools-mods-native-models",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Independent API-only native model companion for Powertools Native Provider API v1",
+  "license": "MIT",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "test": "node --test test/*.test.cjs",
+    "build": "node scripts/build-release.mjs",
+    "install:local": "node scripts/install.mjs"
+  }
+}
