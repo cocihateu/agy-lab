@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+from bundle_base import patch_main  # noqa: E402
 from bundle_context import WINDOWS_X64_CAP_PATCHES  # noqa: E402
 from bundle_login import WINDOWS_X64_LAYOUTS  # noqa: E402
 from platform_windows import (  # noqa: E402
@@ -180,6 +181,96 @@ class UnpackedTreeHashTest(unittest.TestCase):
             file.write_bytes(b"unpacked")
             file.rename(file.with_name("renamed.bin"))
             self.assertNotEqual(tree_sha256(second), baseline)
+
+
+class MainProfileOverrideTest(unittest.TestCase):
+    def test_patch_main_supports_default_and_isolated_profile_dir(self):
+        original = """\"use strict\";
+const electron_1 = require("electron");
+const gotTheLock = electron_1.app.requestSingleInstanceLock();
+if (!gotTheLock) {
+    electron_1.app.quit();
+    process.exit(0);
+}
+// RUN_REST
+        await (0, ideInstall_1.maybeShowIdeInstallWizard)(storageManager);
+const PROTOCOL = (0, signInReturn_1.protocolSchemeFor)(electron_1.app.getName());
+if (!electron_1.app.isDefaultProtocolClient(PROTOCOL, ...protocolClientArgs)) {
+    electron_1.app.setAsDefaultProtocolClient(PROTOCOL, ...protocolClientArgs);
+}
+electron_1.app.on('second-instance', (_event, commandLine) => {
+    const url = commandLine.find((arg) => arg.startsWith(`${PROTOCOL}://`));
+    handleDeepLink(url);
+});
+        });
+        // The app menu bar isn't reachable on Windows (hidden title bar), so"""
+        script = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const source = fs.readFileSync(process.argv[1], 'utf8').split('// RUN_REST')[0];
+function run(cliValue, envValue, includeOptional) {
+  const state = { paths: {}, dirs: [] };
+  const app = {
+    getPath(name) { return name === 'appData' ? '/tmp/appdata' : '/tmp'; },
+    setName(name) { state.name = name; },
+    setPath(name, value) { state.paths[name] = value; },
+    setAppUserModelId(id) { state.appUserModelId = id; },
+    requestSingleInstanceLock() { return true; },
+    quit() {},
+    exit() {},
+    once() {},
+  };
+  if (includeOptional) {
+    app.commandLine = { getSwitchValue(k) { return k === 'agy-lab-profile-dir' ? cliValue : ''; } };
+  }
+  const fakeRequire = name => {
+    if (name === 'electron') return { app, dialog: { showErrorBox() {} } };
+    if (name === 'node:fs') return { mkdirSync(dir) { state.dirs.push(dir); } };
+    if (name === 'node:path') return path;
+    if (name === './lab/main.cjs') return {};
+    throw new Error('unexpected import: ' + name);
+  };
+  const proc = { platform: 'win32', exit() {} };
+  if (includeOptional) proc.env = envValue ? { AGY_LAB_PROFILE_DIR: envValue } : {};
+  vm.runInNewContext('(function() {\n' + source + '\n})()', {
+    require: fakeRequire,
+    process: proc,
+    console: { error() {} },
+  });
+  return { ...state, resolvedExpected: envValue || cliValue ? path.resolve(cliValue || envValue) : path.join('/tmp/appdata', 'AGY Lab') };
+}
+process.stdout.write(JSON.stringify({
+  minimalDefault: run('', '', false),
+  cliOverride: run('/tmp/fork-cli', '/tmp/fork-env', true),
+  envOverride: run('', '/tmp/fork-env', true),
+}));
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            app_root = Path(temporary)
+            main_js = app_root / "dist" / "main.js"
+            main_js.parent.mkdir(parents=True)
+            main_js.write_text(original, encoding="utf-8")
+            patch_main(app_root)
+            result = subprocess.run(["node", "-e", script, str(main_js)], check=True, capture_output=True, text=True)
+            data = json.loads(result.stdout)
+
+            default_case = data["minimalDefault"]
+            self.assertEqual(default_case["name"], "AGY Lab")
+            self.assertEqual(default_case["appUserModelId"], "com.local.agy-lab")
+            self.assertEqual(default_case["paths"]["userData"], default_case["resolvedExpected"])
+            self.assertEqual(default_case["paths"]["sessionData"], str(Path(default_case["resolvedExpected"]) / "Session Data"))
+
+            cli_case = data["cliOverride"]
+            self.assertEqual(cli_case["name"], "AGY Lab Fork")
+            self.assertEqual(cli_case["appUserModelId"], "com.local.agy-lab.fork")
+            self.assertEqual(cli_case["paths"]["userData"], cli_case["resolvedExpected"])
+            self.assertEqual(cli_case["paths"]["logs"], str(Path(cli_case["resolvedExpected"]) / "logs"))
+
+            env_case = data["envOverride"]
+            self.assertEqual(env_case["name"], "AGY Lab Fork")
+            self.assertEqual(env_case["appUserModelId"], "com.local.agy-lab.fork")
+            self.assertEqual(env_case["paths"]["userData"], env_case["resolvedExpected"])
 
 
 if __name__ == "__main__":

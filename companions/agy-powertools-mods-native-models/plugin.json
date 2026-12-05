@@ -1,7 +1,7 @@
 {
   "name": "agy-powertools-mods-native-models",
   "displayName": "原生模型伴生扩展",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "通过 Powertools Native Provider API v1 接入 Magpie 等本地服务。独立模型配置、加密凭据与管理面板；需要支持 API 的 Powertools fork 和 Lab 桥接宿主。",
   "author": "cocihateu",
   "logo": "assets/logo.svg",

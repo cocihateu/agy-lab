@@ -146,14 +146,16 @@ def patch_main(app_root, *, linux_desktop=False):
     bootstrap = '''"use strict";
 {
     const app = require("electron").app;
-    if (process.platform === "win32") app.setAppUserModelId("com.local.agy-lab");
     const path = require("node:path");
     const fs = require("node:fs");
-    const profile = path.join(app.getPath("appData"), "AGY Lab");
+    const rawProfile = (app.commandLine?.getSwitchValue?.("agy-lab-profile-dir") || process.env?.AGY_LAB_PROFILE_DIR || "").trim();
+    const isIsolated = Boolean(rawProfile);
+    if (process.platform === "win32") app.setAppUserModelId(isIsolated ? "com.local.agy-lab.fork" : "com.local.agy-lab");
+    const profile = isIsolated ? path.resolve(rawProfile) : path.join(app.getPath("appData"), "AGY Lab");
     const session = path.join(profile, "Session Data");
     const logs = path.join(profile, "logs");
     for (const dir of [profile, session, logs]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    app.setName("AGY Lab");
+    app.setName(isIsolated ? "AGY Lab Fork" : "AGY Lab");
     app.setPath("userData", profile);
     app.setPath("sessionData", session);
     app.setPath("logs", logs);

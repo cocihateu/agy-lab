@@ -54,21 +54,26 @@ async function openPanel() {
   if (!bridge?.companion.panel) throw Error('Native companion is not enabled or provides no panel');
   if (panelWindow && !panelWindow.isDestroyed()) { panelWindow.show(); panelWindow.focus(); return; }
   const { BrowserWindow } = require('electron');
-  panelWindow = new BrowserWindow({ title: bridge.companion.panel.title, width: 700, height: 800,
-    webPreferences: { preload: path.join(__dirname, 'companion-preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false } });
+  panelWindow = new BrowserWindow({
+    title: bridge.companion.panel.title || '第三方模型',
+    width: 660, height: 740, minWidth: 460, minHeight: 480, autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, 'companion-preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
   require('../hubWindows').registerAuxWindow(panelWindow);
+  if (process.platform === 'win32' || process.platform === 'linux') panelWindow.setMenu(null);
   panelWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   panelWindow.webContents.on('will-navigate', event => event.preventDefault());
   panelWindow.once('closed', () => { panelWindow = undefined; });
   await panelWindow.loadFile(bridge.companion.panel.file);
 }
+function isBridgeConfigured(userData) {
+  try { return JSON.parse(fs.readFileSync(path.join(userData, 'native-companions.json'), 'utf8')).enabled === true; } catch { return false; }
+}
 function install() {
   if (installed) return; installed = true;
   const { app, ipcMain } = require('electron');
   // Do not enable debugging for ordinary Lab. Explicit bridge configuration opts in.
-  let enabled = false;
-  try { enabled = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'native-companions.json'), 'utf8')).enabled === true; } catch {}
-  if (!enabled) return;
+  if (!isBridgeConfigured(app.getPath('userData'))) return;
   process.env.AGY_POWERTOOLS_HOST_MODE = 'lab-api-v1';
   app.commandLine.appendSwitch('remote-debugging-port', '0');
   ipcMain.handle('agy-lab:native-companion-request', async (event, method, route, input) => {
@@ -90,4 +95,4 @@ function install() {
   app.once('ready', () => { runtimePromise = getBridge().then(bridge => bridge && start(bridge)); runtimePromise.catch(error => console.error('[native-companions]', error.message)); });
   app.once('before-quit', () => { void runtimePromise?.then(runtime => runtime?.close()).catch(() => {}); void getBridge().then(bridge => bridge?.registry.close()).catch(() => {}); });
 }
-module.exports = { install, openPanel, prepareNetwork };
+module.exports = { install, openPanel, prepareNetwork, isBridgeConfigured };
