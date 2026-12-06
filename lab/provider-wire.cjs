@@ -325,8 +325,10 @@ function responseChunk(parts, finishReason) {
 
 // Only an explicit HTTP rejection of forced tool choice permits one auto-mode fallback.
 function isUnsupportedForcedToolChoiceError(status, error) {
-  if (status !== 400 && status !== 422) return false;
   const message = String(error?.message || '');
+  const allowedStatus = status === 400 || status === 422 ||
+    (status === 200 && /\bend=provider_error\b|reported a (?:response|stream) error/i.test(message));
+  if (!allowedStatus) return false;
   return /\btool[_ ]?choice\b|\bforced\s+tool/i.test(message) &&
     /(?:does not support|not support(?:ed)?|unsupported|cannot|may not|must be|only supports?|use\s+['"`]?auto\b|invalid.*\b(?:required|any|forced)\b|forces?\s+tool)/i.test(message);
 }

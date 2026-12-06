@@ -492,3 +492,88 @@ for (const [mode, message, expectedPosts] of [
     assert.equal(posts, expectedPosts);
   });
 }
+
+
+const forcedStreamProblem = '林夕 CC: claude-opus-5-5 does not support forced tool_choice; use auto or none (HTTP 400 invalid_request_error)';
+function failedToolResponse(message = forcedStreamProblem, usage) {
+  return { type: 'response.failed', response: { status: 'failed', output: [], error: { code: 'server_error', message }, ...(usage ? { usage } : {}) } };
+}
+function requiredStreamRequest(mode = 'ANY') {
+  return { contents: [{ role: 'user', parts: [{ text: 'read' }] }], tools: [{ functionDeclarations: [{ name: 'read_sample' }] }], toolConfig: { functionCallingConfig: { mode } } };
+}
+
+test('HTTP 200 forced-choice helper requires an explicit provider stream failure marker', () => {
+  assert.equal(isUnsupportedForcedToolChoiceError(200, new Error(forcedStreamProblem)), false);
+  for (const marker of ['end=provider_error', 'reported a response error', 'reported a stream error']) {
+    assert.equal(isUnsupportedForcedToolChoiceError(200, new Error(`${marker}: ${forcedStreamProblem}`)), true);
+  }
+  assert.equal(isUnsupportedForcedToolChoiceError(200, new Error('end=provider_error: concurrency limit exceeded')), false);
+});
+
+for (const format of ['SSE', 'JSON']) {
+  test(`Responses ${format} HTTP 200 failed forced-choice probe falls back and echoes sample`, async context => {
+    const received = [];
+    const baseUrl = await serverFor(async (request, response) => {
+      let raw = '';
+      for await (const chunk of request) raw += chunk;
+      const payload = JSON.parse(raw);
+      received.push(payload);
+      if (received.length === 1) {
+        if (format === 'SSE') sendEvents(response, [failedToolResponse()]);
+        else { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(failedToolResponse().response)); }
+      } else if (received.length === 2) {
+        sendEvents(response, [{ type: 'response.completed', response: { status: 'completed', output: [{ type: 'function_call', id: 'fc_stream_probe', call_id: 'call_stream_probe', name: 'read_sample', arguments: '{}' }] } }]);
+      } else {
+        const sample = JSON.parse(payload.input.find(item => item.type === 'function_call_output').output).content;
+        sendEvents(response, [{ type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: sample }] }] } }]);
+      }
+    }, context);
+    const { probeTools } = require('../lab/tool-probe.cjs');
+    assert.equal((await probeTools({ baseUrl, model: 'claude-opus-5-5', wireApi: 'responses' }, AbortSignal.timeout(5000))).ok, true);
+    assert.equal(received.length, 3);
+    assert.equal(received[0].tool_choice, 'required');
+    assert.equal(Object.hasOwn(received[1], 'tool_choice'), false);
+    assert.deepEqual(received[1].tools, received[0].tools);
+    assert.equal(received[2].tool_choice, 'none');
+  });
+}
+
+for (const [scenario, message, emit, mode, expectedPosts] of [
+  ['already emitted', forcedStreamProblem, true, 'ANY', 1],
+  ['concurrency', 'Concurrency limit exceeded', false, 'ANY', 1],
+  ['nonforced', forcedStreamProblem, false, 'AUTO', 1],
+  ['second failure', forcedStreamProblem, false, 'ANY', 2],
+]) {
+  test(`Responses HTTP 200 ${scenario} is bounded to ${expectedPosts} posts`, async context => {
+    const received = [], chunks = [], usages = [];
+    let onPosts = 0;
+    const baseUrl = await serverFor(async (request, response) => {
+      let raw = '';
+      for await (const chunk of request) raw += chunk;
+      received.push(JSON.parse(raw));
+      sendEvents(response, [...(emit ? [{ type: 'response.output_text.delta', item_id: 'msg_partial', delta: 'Partial' }] : []),
+        failedToolResponse(message, { input_tokens: 2, output_tokens: 1, total_tokens: 3 })]);
+    }, context);
+    await assert.rejects(generateResponses({ connection: { baseUrl, model: 'claude-opus-5-5', wireApi: 'responses' }, request: requiredStreamRequest(mode),
+      signal: AbortSignal.timeout(5000), onPost: () => onPosts++, onUsage: value => usages.push(value), onChunk: value => chunks.push(value) }), /reported a response error/);
+    assert.equal(received.length, expectedPosts);
+    assert.equal(onPosts, expectedPosts);
+    assert.equal(chunks.length > 0, emit);
+    assert.equal(usages.length, expectedPosts);
+    if (expectedPosts === 2) assert.equal(Object.hasOwn(received[1], 'tool_choice'), false);
+  });
+}
+
+test('Responses HTTP 200 forced-choice failure never retries after cancellation', async context => {
+  const controller = new AbortController();
+  let posts = 0;
+  const baseUrl = await serverFor(async (request, response) => {
+    for await (const chunk of request) {}
+    posts++;
+    sendEvents(response, [failedToolResponse(forcedStreamProblem, { input_tokens: 2, output_tokens: 0, total_tokens: 2 })]);
+  }, context);
+  await assert.rejects(generateResponses({ connection: { baseUrl, model: 'claude-opus-5-5', wireApi: 'responses' }, request: requiredStreamRequest(),
+    signal: controller.signal, onUsage: () => controller.abort(), onChunk() {} }));
+  assert.equal(posts, 1);
+  assert.equal(controller.signal.aborted, true);
+});

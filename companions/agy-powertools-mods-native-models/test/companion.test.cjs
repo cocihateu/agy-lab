@@ -122,3 +122,49 @@ for(const wireApi of ['responses','chat']){
   });
  }
 }
+
+
+const forced200Problem=forcedToolProblem+' (HTTP 400 invalid_request_error)';
+function failed200Response(message=forced200Problem){return {type:'response.failed',response:{status:'failed',output:[],error:{code:'server_error',message}}};}
+function stream200Failure(res,wireApi,message=forced200Problem,emit=false,format='SSE'){
+ if(format==='JSON'){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(failed200Response(message).response));return;}
+ res.writeHead(200,{'content-type':'text/event-stream'});
+ const first=wireApi==='responses'?{type:'response.output_text.delta',item_id:'partial',delta:'Partial'}:{choices:[{index:0,delta:{content:'Partial'}}]};
+ const failure=wireApi==='responses'?failed200Response(message):{error:{code:'server_error',message}};
+ res.end((emit?'data: '+JSON.stringify(first)+'\n\n':'')+'data: '+JSON.stringify(failure)+'\n\n');
+}
+
+test('companion HTTP 200 helper only accepts explicit provider failure markers',()=>{
+ assert.equal(isUnsupportedForcedToolChoiceError(200,new Error(forced200Problem)),false);
+ for(const marker of ['end=provider_error','reported a response error','reported a stream error'])assert.equal(isUnsupportedForcedToolChoiceError(200,new Error(marker+': '+forced200Problem)),true);
+ assert.equal(isUnsupportedForcedToolChoiceError(200,new Error('end=provider_error: Concurrency limit exceeded')),false);
+});
+
+for(const [wireApi,format] of [['responses','SSE'],['responses','JSON'],['chat','SSE']]){
+ test(`companion ${wireApi} HTTP 200 ${format} forced-choice probe falls back and echoes sample`,async t=>{
+  const received=[];const baseUrl=await server(t,async(req,res)=>{
+   const body=await json(req);received.push(body);
+   if(received.length===1){stream200Failure(res,wireApi,forced200Problem,false,format);return;}
+   if(received.length===2){
+    if(wireApi==='responses')responsesEvent(res,[{type:'function_call',id:'fc_200',call_id:'call_200',name:'read_sample',arguments:'{}'}]);
+    else {res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{index:0,delta:{tool_calls:[{index:0,id:'call_200',function:{name:'read_sample',arguments:'{}'}}]},finish_reason:'tool_calls'}]})+'\n\n');}
+    return;
+   }
+   const sample=wireApi==='responses'?JSON.parse(body.input.find(item=>item.type==='function_call_output').output).content:JSON.parse(body.messages.find(item=>item.role==='tool').content).content;
+   if(wireApi==='responses')responsesEvent(res,[{type:'message',role:'assistant',content:[{type:'output_text',text:sample}]}]);else chunk(res,sample);
+  });
+  assert.equal((await probeTools({baseUrl,model:'claude-opus-5-5',wireApi},AbortSignal.timeout(5000))).ok,true);
+  assert.equal(received.length,3);assert.equal(received[0].tool_choice,'required');assert.equal(Object.hasOwn(received[1],'tool_choice'),false);assert.deepEqual(received[1].tools,received[0].tools);assert.equal(received[2].tool_choice,'none');
+ });
+}
+for(const wireApi of ['responses','chat']){
+ for(const [scenario,message,emit,mode,expectedPosts] of [['after delta',forced200Problem,true,'ANY',1],['concurrency','Concurrency limit exceeded',false,'ANY',1],['nonforced',forced200Problem,false,'AUTO',1],['second failure',forced200Problem,false,'ANY',2]]){
+  test(`companion ${wireApi} HTTP 200 ${scenario} bounded to ${expectedPosts} posts`,async t=>{
+   const received=[],chunks=[];let onPosts=0;
+   const baseUrl=await server(t,async(req,res)=>{received.push(await json(req));stream200Failure(res,wireApi,message,emit);});
+   await assert.rejects(generate({connection:{baseUrl,model:'claude-opus-5-5',wireApi},request:{contents:[{role:'user',parts:[{text:'read'}]}],tools:[{functionDeclarations:[{name:'read_sample'}]}],toolConfig:{functionCallingConfig:{mode}}},signal:AbortSignal.timeout(5000),onPost:()=>onPosts++,onChunk:value=>chunks.push(value)}),/reported a (?:response|stream) error/);
+   assert.equal(received.length,expectedPosts);assert.equal(onPosts,expectedPosts);assert.equal(chunks.length>0,emit);
+   if(expectedPosts===2)assert.equal(Object.hasOwn(received[1],'tool_choice'),false);
+  });
+ }
+}

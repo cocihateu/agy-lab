@@ -142,3 +142,51 @@ for (const [status, message, expectedPosts] of [
     assert.equal(posts, expectedPosts);
   });
 }
+
+
+const chatForcedStreamProblem = '林夕 CC: claude-opus-5-5 does not support forced tool_choice; use auto or none (HTTP 400 invalid_request_error)';
+function chatStreamFailure(response, message = chatForcedStreamProblem, emit = false) {
+  response.writeHead(200, { 'content-type': 'text/event-stream' });
+  const prefix = emit ? `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Partial' } }] })}\n\n` : '';
+  response.end(prefix + `data: ${JSON.stringify({ error: { code: 'server_error', message } })}\n\n`);
+}
+
+test('chat HTTP 200 stream forced-choice probe falls back before output and echoes sample', async context => {
+  const received = [];
+  const baseUrl = await serverFor(async (request, response) => {
+    const payload = await readPayload(request);
+    received.push(payload);
+    if (received.length === 1) chatStreamFailure(response);
+    else if (received.length === 2) reply(response, { tool_calls: [{ index: 0, id: 'call_stream_probe', function: { name: 'read_sample', arguments: '{}' } }] }, 'tool_calls');
+    else reply(response, { content: JSON.parse(payload.messages.find(item => item.role === 'tool').content).content }, 'stop');
+  }, context);
+  assert.equal((await probeTools({ baseUrl, model: 'claude-opus-5-5' }, AbortSignal.timeout(5000))).ok, true);
+  assert.equal(received.length, 3);
+  assert.equal(received[0].tool_choice, 'required');
+  assert.equal(Object.hasOwn(received[1], 'tool_choice'), false);
+  assert.deepEqual(received[1].tools, received[0].tools);
+  assert.equal(received[2].tool_choice, 'none');
+});
+
+for (const [scenario, message, emit, expectedPosts] of [
+  ['after delta', chatForcedStreamProblem, true, 1],
+  ['concurrency', 'Concurrency limit exceeded', false, 1],
+  ['second failure', chatForcedStreamProblem, false, 2],
+]) {
+  test(`chat HTTP 200 ${scenario} is bounded to ${expectedPosts} posts`, async context => {
+    const received = [], chunks = [];
+    let onPosts = 0;
+    const baseUrl = await serverFor(async (request, response) => {
+      received.push(await readPayload(request));
+      chatStreamFailure(response, message, emit);
+    }, context);
+    const { generate } = require('../lab/provider.cjs');
+    await assert.rejects(generate({ connection: { baseUrl, model: 'claude-opus-5-5' }, request: {
+      contents: [{ role: 'user', parts: [{ text: 'read' }] }], tools: [{ functionDeclarations: [{ name: 'read_sample' }] }], toolConfig: { functionCallingConfig: { mode: 'ANY' } },
+    }, signal: AbortSignal.timeout(5000), onPost: () => onPosts++, onChunk: value => chunks.push(value) }), /reported a stream error/);
+    assert.equal(received.length, expectedPosts);
+    assert.equal(onPosts, expectedPosts);
+    assert.equal(chunks.length > 0, emit);
+    if (expectedPosts === 2) assert.equal(Object.hasOwn(received[1], 'tool_choice'), false);
+  });
+}

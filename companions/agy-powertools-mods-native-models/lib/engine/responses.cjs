@@ -165,21 +165,33 @@ async function generateResponses({ connection, request, signal, onChunk, onPost,
   const payload = requestFor(connection, request, reasoningEffort, cache, serviceTier);
   const headers = { 'content-type': 'application/json', accept: 'text/event-stream', ...clientHeaders(connection, cache?.session) };
   if (connection.apiKey) headers.authorization = `Bearer ${connection.apiKey}`;
-  let response = await postStream(url, {
-    method: 'POST', headers, body: JSON.stringify(payload), signal, redirect: 'error',
-  }, { avoidReplay: true, onPost });
-  if (!response.ok) {
-    const error = await httpError(response, connection.apiKey);
-    const fallback = isUnsupportedForcedToolChoiceError(response.status, error)
+  let emitted = false;
+  let lastStatus = 0;
+  async function attempt(bodyPayload, handleChunk) {
+    const response = await postStream(url, {
+      method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
+    }, { avoidReplay: true, onPost });
+    lastStatus = response.status;
+    if (!response.ok) throw await httpError(response, connection.apiKey);
+    try {
+      return await consumeProviderStream(response, signal, connection.apiKey,
+        () => readResponses(response, handleChunk, { openai, apiKey: connection.apiKey, signal, onUsage }));
+    } catch (error) {
+      await Promise.resolve().then(() => response.body?.cancel?.()).catch(() => {});
+      throw error;
+    }
+  }
+  try {
+    return await attempt(payload, chunk => {
+      emitted = true;
+      return onChunk(chunk);
+    });
+  } catch (error) {
+    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus, error)
       ? withoutForcedToolChoice(payload) : null;
     if (!fallback) throw error;
-    response = await postStream(url, {
-      method: 'POST', headers, body: JSON.stringify(fallback), signal, redirect: 'error',
-    }, { avoidReplay: true, onPost });
-    if (!response.ok) throw await httpError(response, connection.apiKey);
+    return await attempt(fallback, onChunk);
   }
-  return consumeProviderStream(response, signal, connection.apiKey,
-    () => readResponses(response, onChunk, { openai, apiKey: connection.apiKey, signal, onUsage }));
 }
 
 module.exports = { generateResponses, requestFor };
