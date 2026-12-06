@@ -398,3 +398,97 @@ test('replays a reply that continued after a rejected tool call and reached the 
   ]);
   assert.throws(() => requestFor(connection, history(['Something else.']), 'low'), /Cannot replay/);
 });
+
+
+const { isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('../lab/provider-wire.cjs');
+
+test('forced choice helpers are pure and reject unrelated/nonforced failures', () => {
+  const message = '林夕 CC: claude-opus-5-5 does not support forced tool_choice; use auto or none';
+  assert.equal(isUnsupportedForcedToolChoiceError(400, new Error(message)), true);
+  assert.equal(isUnsupportedForcedToolChoiceError(422, new Error(message)), true);
+  for (const status of [401, 403, 429, 500]) assert.equal(isUnsupportedForcedToolChoiceError(status, new Error(message)), false);
+  for (const message of ['unsupported response format', 'tool_choice failed', 'Invalid request body']) {
+    assert.equal(isUnsupportedForcedToolChoiceError(400, new Error(message)), false);
+  }
+  for (const payload of [null, undefined, 42, 'required', true]) assert.equal(withoutForcedToolChoice(payload), null);
+  for (const quote of ["'", '"', '`']) assert.equal(isUnsupportedForcedToolChoiceError(400, new Error(`tool_choice: use ${quote}auto${quote}`)), true);
+  const tools = [{ type: 'function', name: 'read' }, { type: 'function', function: { name: 'write' } }];
+  for (const choice of ['auto', 'none', undefined, { type: 'allowed_tools', mode: 'auto', tools: [] }]) {
+    assert.equal(withoutForcedToolChoice({ tools, tool_choice: choice }), null);
+  }
+  for (const [choice, expected] of [
+    ['required', tools],
+    [{ type: 'allowed_tools', mode: 'required', tools: [{ name: 'write' }] }, [tools[1]]],
+    [{ type: 'function', name: 'read' }, [tools[0]]],
+    [{ type: 'function', function: { name: 'write' } }, [tools[1]]],
+  ]) {
+    const payload = { tools, tool_choice: choice, model: 'model', stream: true };
+    const before = JSON.stringify(payload);
+    const fallback = withoutForcedToolChoice(payload);
+    assert.equal(JSON.stringify(payload), before);
+    assert.notEqual(fallback, payload);
+    assert.equal(Object.hasOwn(fallback, 'tool_choice'), false);
+    assert.deepEqual(fallback.tools, expected);
+    assert.equal(fallback.model, 'model');
+    assert.equal(fallback.stream, true);
+  }
+});
+
+for (const restricted of [false, true]) {
+  test(`Responses forced choice fallback preserves ${restricted ? 'allowed tool restriction' : 'required tools'}`, async context => {
+    const received = [], authorizations = [];
+    let posts = 0;
+    const baseUrl = await serverFor(async (request, response) => {
+      let raw = '';
+      for await (const chunk of request) raw += chunk;
+      received.push(JSON.parse(raw));
+      authorizations.push(request.headers.authorization);
+      if (received.length === 1) {
+        response.writeHead(422, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'tool choice required is unsupported; use auto' } }));
+      } else {
+        sendEvents(response, [{ type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }] } }]);
+      }
+    }, context);
+    const request = {
+      contents: [{ role: 'user', parts: [{ text: 'read' }] }],
+      tools: [{ functionDeclarations: [{ name: 'read' }, { name: 'write' }] }],
+      toolConfig: { functionCallingConfig: { mode: 'ANY', ...(restricted ? { allowedFunctionNames: ['read'] } : {}) } },
+    };
+    const before = JSON.stringify(request), chunks = [];
+    await generateResponses({ connection: { baseUrl, model: 'claude-opus-5-5', wireApi: 'responses', apiKey: 'test-provider-key' }, request,
+      signal: AbortSignal.timeout(5000), onPost: () => posts++, onChunk: value => chunks.push(value) });
+    assert.equal(posts, 2);
+    assert.equal(received.length, 2);
+    assert.deepEqual(authorizations, ['Bearer test-provider-key', 'Bearer test-provider-key']);
+    assert.equal(JSON.stringify(request), before);
+    assert.equal(Object.hasOwn(received[1], 'tool_choice'), false);
+    assert.deepEqual(received[1].tools.map(tool => tool.name), restricted ? ['read'] : ['read', 'write']);
+    const { tool_choice, tools, ...initialRest } = received[0];
+    const { tools: fallbackTools, ...fallbackRest } = received[1];
+    assert.deepEqual(fallbackRest, initialRest);
+    assert.match(JSON.stringify(chunks), /OK/);
+    assert.equal(restricted ? received[0].tool_choice.mode : received[0].tool_choice, 'required');
+  });
+}
+
+for (const [mode, message, expectedPosts] of [
+  ['ANY', 'Invalid request body', 1],
+  ['AUTO', 'tool_choice unsupported; use auto', 1],
+  ['NONE', 'tool_choice unsupported; use auto', 1],
+  ['ANY', 'tool_choice unsupported; use auto', 2],
+]) {
+  test(`Responses ${mode} HTTP 400 is bounded to ${expectedPosts} posts: ${message}`, async context => {
+    let posts = 0;
+    const baseUrl = await serverFor(async (request, response) => {
+      for await (const chunk of request) {}
+      posts++;
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message } }));
+    }, context);
+    await assert.rejects(generateResponses({ connection: { baseUrl, model: 'claude-opus-5-5', wireApi: 'responses' },
+      request: { contents: [{ role: 'user', parts: [{ text: 'read' }] }], tools: [{ functionDeclarations: [{ name: 'read' }] }], toolConfig: { functionCallingConfig: { mode } } },
+      signal: AbortSignal.timeout(5000), onChunk() {} }), /HTTP 400/);
+    assert.equal(posts, expectedPosts);
+  });
+}

@@ -1,7 +1,7 @@
 // Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
 'use strict';
 
-const { normalizeBaseUrl, messagesFor, toolsFor, httpError, postStream, clientHeaders } = require('./provider-wire.cjs');
+const { normalizeBaseUrl, messagesFor, toolsFor, httpError, postStream, clientHeaders, isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('./provider-wire.cjs');
 const { consumeProviderStream } = require('./model-provider-error.cjs');
 const { readResponses, signatureFrom } = require('./responses-output.cjs');
 
@@ -165,10 +165,19 @@ async function generateResponses({ connection, request, signal, onChunk, onPost,
   const payload = requestFor(connection, request, reasoningEffort, cache, serviceTier);
   const headers = { 'content-type': 'application/json', accept: 'text/event-stream', ...clientHeaders(connection, cache?.session) };
   if (connection.apiKey) headers.authorization = `Bearer ${connection.apiKey}`;
-  const response = await postStream(url, {
+  let response = await postStream(url, {
     method: 'POST', headers, body: JSON.stringify(payload), signal, redirect: 'error',
   }, { avoidReplay: true, onPost });
-  if (!response.ok) throw await httpError(response, connection.apiKey);
+  if (!response.ok) {
+    const error = await httpError(response, connection.apiKey);
+    const fallback = isUnsupportedForcedToolChoiceError(response.status, error)
+      ? withoutForcedToolChoice(payload) : null;
+    if (!fallback) throw error;
+    response = await postStream(url, {
+      method: 'POST', headers, body: JSON.stringify(fallback), signal, redirect: 'error',
+    }, { avoidReplay: true, onPost });
+    if (!response.ok) throw await httpError(response, connection.apiKey);
+  }
   return consumeProviderStream(response, signal, connection.apiKey,
     () => readResponses(response, onChunk, { openai, apiKey: connection.apiKey, signal, onUsage }));
 }

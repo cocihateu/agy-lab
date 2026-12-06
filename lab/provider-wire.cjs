@@ -323,4 +323,41 @@ function responseChunk(parts, finishReason) {
   return { candidates: [candidate] };
 }
 
-module.exports = { normalizeBaseUrl, messagesFor, toolsFor, sseData, responseFrames, responseChunk, httpError, postStream, clientHeaders };
+// Only an explicit HTTP rejection of forced tool choice permits one auto-mode fallback.
+function isUnsupportedForcedToolChoiceError(status, error) {
+  if (status !== 400 && status !== 422) return false;
+  const message = String(error?.message || '');
+  return /\btool[_ ]?choice\b|\bforced\s+tool/i.test(message) &&
+    /(?:does not support|not support(?:ed)?|unsupported|cannot|may not|must be|only supports?|use\s+['"`]?auto\b|invalid.*\b(?:required|any|forced)\b|forces?\s+tool)/i.test(message);
+}
+
+// Return a new payload while retaining the approved tool restrictions.
+function withoutForcedToolChoice(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const choice = payload.tool_choice;
+  if (choice === 'required') {
+    const { tool_choice, ...fallback } = payload;
+    return fallback;
+  }
+  if (choice?.type === 'allowed_tools' && choice.mode === 'required') {
+    const { tool_choice, ...fallback } = payload;
+    const allowedNames = new Set((choice.tools || []).map(tool => tool?.name).filter(Boolean));
+    if (Array.isArray(payload.tools) && allowedNames.size) {
+      const tools = payload.tools.filter(tool => allowedNames.has(tool.name ?? tool.function?.name));
+      if (tools.length) fallback.tools = tools;
+    }
+    return fallback;
+  }
+  const name = choice?.name ?? choice?.function?.name;
+  if (choice?.type === 'function' && name) {
+    const { tool_choice, ...fallback } = payload;
+    if (Array.isArray(payload.tools)) {
+      const tools = payload.tools.filter(tool => (tool.name ?? tool.function?.name) === name);
+      if (tools.length) fallback.tools = tools;
+    }
+    return fallback;
+  }
+  return null;
+}
+
+module.exports = { isUnsupportedForcedToolChoiceError, withoutForcedToolChoice, normalizeBaseUrl, messagesFor, toolsFor, sseData, responseFrames, responseChunk, httpError, postStream, clientHeaders };

@@ -76,3 +76,49 @@ test('Responses format and reasoning effort continue to work',async t=>{
  const baseUrl=await server(t,async(req,res)=>{assert.equal(req.url,'/v1/responses');const body=await json(req);assert.equal(body.reasoning.effort,'high');res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({type:'response.completed',response:{status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'OK'}]}]}})+'\n\n');});
  const chunks=[];await generate({connection:{baseUrl,model:'coder',wireApi:'responses'},request:{contents:[{role:'user',parts:[{text:'hi'}]}]},reasoningEffort:'high',signal:AbortSignal.timeout(5000),onChunk:value=>chunks.push(value)});assert.match(JSON.stringify(chunks),/OK/);
 });
+
+
+const {isUnsupportedForcedToolChoiceError,withoutForcedToolChoice}=require('../lib/engine/provider-wire.cjs');
+const forcedToolProblem='林夕 CC: claude-opus-5-5 does not support forced tool_choice; use auto or none';
+function rejectForced(res,status=400,message=forcedToolProblem){res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify({error:{message}}));}
+function responsesEvent(res,output){res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({type:'response.completed',response:{status:'completed',output}})+'\n\n');}
+
+test('companion forced-choice helpers preserve names and input payload',()=>{
+ assert.equal(isUnsupportedForcedToolChoiceError(422,new Error(forcedToolProblem)),true);
+ assert.equal(isUnsupportedForcedToolChoiceError(429,new Error(forcedToolProblem)),false);
+ assert.equal(isUnsupportedForcedToolChoiceError(400,new Error('unsupported response format')),false);
+ for(const payload of [null,undefined,42,'required',true])assert.equal(withoutForcedToolChoice(payload),null);
+ for(const quote of ["'",'"','`'])assert.equal(isUnsupportedForcedToolChoiceError(400,new Error(`tool_choice: use ${quote}auto${quote}`)),true);
+ const tools=[{type:'function',name:'read'},{type:'function',function:{name:'write'}}];
+ const payload={tools,tool_choice:{type:'allowed_tools',mode:'required',tools:[{name:'write'}]},stream:true};
+ const before=JSON.stringify(payload),fallback=withoutForcedToolChoice(payload);
+ assert.deepEqual(fallback.tools,[tools[1]]);assert.equal(Object.hasOwn(fallback,'tool_choice'),false);assert.equal(JSON.stringify(payload),before);
+ assert.deepEqual(withoutForcedToolChoice({tools,tool_choice:{type:'function',name:'read'}}).tools,[tools[0]]);
+ assert.equal(withoutForcedToolChoice({tools,tool_choice:'none'}),null);
+});
+
+for(const wireApi of ['responses','chat']){
+ test(`companion ${wireApi} probe handles exact forced-tool rejection and round trips sample`,async t=>{
+  const received=[];const baseUrl=await server(t,async(req,res)=>{
+   assert.equal(req.url,wireApi==='responses'?'/v1/responses':'/v1/chat/completions');
+   const body=await json(req);received.push(body);
+   if(received.length===1){rejectForced(res);return;}
+   if(received.length===2){
+    if(wireApi==='responses')responsesEvent(res,[{type:'function_call',id:'fc_probe',call_id:'call_probe',name:'read_sample',arguments:'{}'}]);
+    else {res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{index:0,delta:{tool_calls:[{index:0,id:'call_probe',function:{name:'read_sample',arguments:'{}'}}]},finish_reason:'tool_calls'}]})+'\n\n');}
+    return;
+   }
+   const sample=wireApi==='responses'?JSON.parse(body.input.find(item=>item.type==='function_call_output').output).content:JSON.parse(body.messages.find(item=>item.role==='tool').content).content;
+   if(wireApi==='responses')responsesEvent(res,[{type:'message',role:'assistant',content:[{type:'output_text',text:sample}]}]);else chunk(res,sample);
+  });
+  assert.equal((await probeTools({baseUrl,model:'claude-opus-5-5',wireApi},AbortSignal.timeout(5000))).ok,true);
+  assert.equal(received.length,3);assert.equal(received[0].tool_choice,'required');assert.equal(Object.hasOwn(received[1],'tool_choice'),false);assert.deepEqual(received[1].tools,received[0].tools);assert.equal(received[2].tool_choice,'none');
+ });
+ for(const [status,message,mode,expectedPosts] of [[400,'Invalid request body','ANY',1],[422,forcedToolProblem,'ANY',2],[401,forcedToolProblem,'ANY',1],[429,forcedToolProblem,'ANY',1],[400,forcedToolProblem,'AUTO',1],[400,forcedToolProblem,'NONE',1]]){
+  test(`companion ${wireApi} ${mode} error ${status} bounded to ${expectedPosts} posts`,async t=>{
+   let posts=0,onPosts=0;const baseUrl=await server(t,async(req,res)=>{await json(req);posts++;rejectForced(res,status,message);});
+   await assert.rejects(generate({connection:{baseUrl,model:'claude-opus-5-5',wireApi},request:{contents:[{role:'user',parts:[{text:'read'}]}],tools:[{functionDeclarations:[{name:'read_sample'}]}],toolConfig:{functionCallingConfig:{mode}}},signal:AbortSignal.timeout(5000),onPost:()=>onPosts++,onChunk() {}}),new RegExp(`HTTP ${status}`));
+   assert.equal(posts,expectedPosts);assert.equal(onPosts,expectedPosts);
+  });
+ }
+}

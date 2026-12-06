@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalizeBaseUrl, messagesFor, toolsFor, httpError, postStream, clientHeaders } = require('./provider-wire.cjs');
+const { normalizeBaseUrl, messagesFor, toolsFor, httpError, postStream, clientHeaders, isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('./provider-wire.cjs');
 const { consumeProviderStream } = require('./model-provider-error.cjs');
 const { SIWC_RESOURCE_URL, formatSiwcError, siwcRequestTier } = require('./siwc.cjs');
 const { readResponses, signatureFrom } = require('./responses-output.cjs');
@@ -193,11 +193,20 @@ async function generateResponses({ connection, request, signal, onChunk, onPost,
   const payload = requestFor(connection, request, reasoningEffort, cache, serviceTier);
   const headers = { 'content-type': 'application/json', accept: 'text/event-stream', ...clientHeaders(connection, cache?.session) };
   if (connection.apiKey) headers.authorization = `Bearer ${connection.apiKey}`;
-  const response = await postStream(url, {
+  let response = await postStream(url, {
     method: 'POST', headers, body: JSON.stringify(payload), signal, redirect: 'error',
   }, { avoidReplay: isSiwc, onPost });
   const formatError = isSiwc ? (body, status) => formatSiwcError(body, status, serviceTier) : undefined;
-  if (!response.ok) throw await httpError(response, connection.apiKey, formatError);
+  if (!response.ok) {
+    const error = await httpError(response, connection.apiKey, formatError);
+    const fallback = isUnsupportedForcedToolChoiceError(response.status, error)
+      ? withoutForcedToolChoice(payload) : null;
+    if (!fallback) throw error;
+    response = await postStream(url, {
+      method: 'POST', headers, body: JSON.stringify(fallback), signal, redirect: 'error',
+    }, { avoidReplay: isSiwc, onPost });
+    if (!response.ok) throw await httpError(response, connection.apiKey, formatError);
+  }
   return consumeProviderStream(response, signal, connection.apiKey,
     () => readResponses(response, onChunk, { openai, isSiwc, formatError, apiKey: connection.apiKey, signal, onUsage }));
 }

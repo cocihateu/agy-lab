@@ -100,3 +100,45 @@ test('reports a model that does not use the returned tool result', async (contex
     message: '模型未正确接收测试工具的结果。',
   });
 });
+
+
+test('tool probe retries explicit forced choice rejection once and preserves the result round trip', async context => {
+  const received = [];
+  const baseUrl = await serverFor(async (request, response) => {
+    const payload = await readPayload(request);
+    received.push(payload);
+    if (received.length === 1) {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: '林夕 CC: claude-opus-5-5 does not support forced tool_choice; use auto or none' } }));
+    } else if (received.length === 2) {
+      reply(response, { tool_calls: [{ index: 0, id: 'fallback-call', function: { name: 'read_sample', arguments: '{}' } }] }, 'tool_calls');
+    } else {
+      reply(response, { content: JSON.parse(payload.messages.find(message => message.role === 'tool').content).content }, 'stop');
+    }
+  }, context);
+  assert.equal((await probeTools({ baseUrl, model: 'claude-opus-5-5' }, AbortSignal.timeout(5000))).ok, true);
+  assert.equal(received.length, 3);
+  assert.equal(received[0].tool_choice, 'required');
+  assert.equal(Object.hasOwn(received[1], 'tool_choice'), false);
+  assert.deepEqual(received[1].tools, received[0].tools);
+  assert.equal(received[2].tool_choice, 'none');
+});
+
+for (const [status, message, expectedPosts] of [
+  [400, 'Invalid request body', 1],
+  [401, 'tool_choice unsupported; use auto', 1],
+  [429, 'tool_choice unsupported; use auto', 1],
+  [422, 'tool_choice required is unsupported', 2],
+]) {
+  test(`chat error ${status} only retries explicit forced choice once (${expectedPosts} posts)`, async context => {
+    let posts = 0;
+    const baseUrl = await serverFor(async (request, response) => {
+      await readPayload(request);
+      posts++;
+      response.writeHead(status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message } }));
+    }, context);
+    await assert.rejects(probeTools({ baseUrl, model: 'claude-opus-5-5' }, AbortSignal.timeout(5000)), new RegExp(`HTTP ${status}`));
+    assert.equal(posts, expectedPosts);
+  });
+}

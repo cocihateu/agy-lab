@@ -3,7 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { usesResponses, isOfficialOpenAI } = require('./reasoning.cjs');
 
-const { normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, httpError, postStream, clientHeaders } = require('./provider-wire.cjs');
+const { normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, httpError, postStream, clientHeaders, isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('./provider-wire.cjs');
 const { consumeProviderStream, withProviderDetails } = require('./model-provider-error.cjs');
 const { generateResponses } = require('./responses.cjs');
 const { usageTracker } = require('./provider-usage.cjs');
@@ -86,10 +86,19 @@ async function generate(options) {
   const payload = requestFor(connection, request, reasoningEffort, cache);
   const headers = { 'content-type': 'application/json', accept: 'text/event-stream', ...clientHeaders(connection, cache?.session) };
   if (connection.apiKey) headers.authorization = `Bearer ${connection.apiKey}`;
-  const response = await postStream(url, {
+  let response = await postStream(url, {
     method: 'POST', headers, body: JSON.stringify(payload), signal, redirect: 'error',
   }, { onPost });
-  if (!response.ok) throw await httpError(response, connection.apiKey);
+  if (!response.ok) {
+    const error = await httpError(response, connection.apiKey);
+    const fallback = isUnsupportedForcedToolChoiceError(response.status, error)
+      ? withoutForcedToolChoice(payload) : null;
+    if (!fallback) throw error;
+    response = await postStream(url, {
+      method: 'POST', headers, body: JSON.stringify(fallback), signal, redirect: 'error',
+    }, { onPost });
+    if (!response.ok) throw await httpError(response, connection.apiKey);
+  }
   return consumeProviderStream(response, signal, connection.apiKey,
     () => readCompletions(response, onChunk, onUsage, connection.apiKey));
 }
