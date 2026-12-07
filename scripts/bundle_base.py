@@ -24,6 +24,9 @@ ANTIGRAVITY_UNPACKED_TREE_SHA256 = "6e7ec1d5d3ec795c1690199398b7f8f54527939fe969
 # Visible name only: the profile, keychain entries and URL scheme keep the "AGY Lab" identity.
 DISPLAY_NAME = "Antigravity Lab"
 BUNDLE_ID = "com.local.agy-lab"
+# Google's success page falls back to antigravity://oauth-success for unknown apps
+# (including agy-lab); antigravity-cli keeps the page open without starting the original app.
+AUTH_SUCCESS_APP = "antigravity-cli"
 OFFICIAL_REQUIREMENT = (
     '=identifier "com.google.antigravity" and anchor apple generic '
     'and certificate 1[field.1.2.840.113635.100.6.2.6] '
@@ -301,8 +304,8 @@ def patch_language_server(app_root, *, wsl_nat=False):
         source = replace_once(
             source,
             "        const env = { ...process.env, ...loginShellEnv };",
-            """        const env = { ...process.env, ...loginShellEnv };
-        env['ANTIGRAVITY_AUTH_SUCCESS_APP'] = 'agy-lab';""",
+            f"""        const env = {{ ...process.env, ...loginShellEnv }};
+        env['ANTIGRAVITY_AUTH_SUCCESS_APP'] = '{AUTH_SUCCESS_APP}';""",
             "language-server environment",
         )
         source = replace_once(
@@ -328,13 +331,13 @@ def patch_language_server(app_root, *, wsl_nat=False):
 
 
 def patch_wsl_auth_app(source):
-    # Set the callback scheme after any distro exports, without relying on WSLENV.
+    # Select the no-deep-link success page after any distro exports, without relying on WSLENV.
     wsl_exec = 'ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@"'
     expected = 2 if "WSL_ENV_EXPORTS_VAR" in source else 1
     count = source.count(wsl_exec)
     if count != expected:
         raise RuntimeError(f"Unsupported runtime: expected {expected} WSL language-server exec hooks, found {count}")
-    return source.replace(wsl_exec, "ANTIGRAVITY_AUTH_SUCCESS_APP=agy-lab " + wsl_exec)
+    return source.replace(wsl_exec, f"ANTIGRAVITY_AUTH_SUCCESS_APP={AUTH_SUCCESS_APP} " + wsl_exec)
 
 
 def keep_wsl_nat_proxy(source):

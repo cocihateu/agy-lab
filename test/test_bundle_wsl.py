@@ -221,7 +221,7 @@ WSL_BOOTSTRAP = '''const wslBootstrap = wslEnvExports
     ? `eval "$${wsl_1.WSL_ENV_EXPORTS_VAR}"; unset ${wsl_1.WSL_ENV_EXPORTS_VAR}; ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@"`
     : `ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@"`;
 '''
-LAB_WSL_EXEC = "ANTIGRAVITY_AUTH_SUCCESS_APP=agy-lab " + WSL_EXEC
+LAB_WSL_EXEC = "ANTIGRAVITY_AUTH_SUCCESS_APP=antigravity-cli " + WSL_EXEC
 
 
 class WslDesktopLaunchTest(unittest.TestCase):
@@ -307,7 +307,8 @@ async function shouldRestart(code, signal) {
     assert.ok(lastSpawn.args.includes('--read_host_bridge_token_from_stdin'));
     assert.deepEqual(lastSpawn.stdin, ['test-auth\n']);
     assert.equal(lastSpawn.env.WSLENV, 'native/u:HTTP_PROXY/u');
-    assert.deepEqual(lastSpawn.spawnArgs, ['ANTIGRAVITY_AUTH_SUCCESS_APP=agy-lab ANTIGRAVITY_VSCODE_HOST=1 exec "/test/language_server" "$@"']);
+    assert.equal(lastSpawn.env.ANTIGRAVITY_AUTH_SUCCESS_APP, 'antigravity-cli');
+    assert.deepEqual(lastSpawn.spawnArgs, ['ANTIGRAVITY_AUTH_SUCCESS_APP=antigravity-cli ANTIGRAVITY_VSCODE_HOST=1 exec "/test/language_server" "$@"']);
     assert.equal(lastSpawn.env.HTTP_PROXY, 'http://127.0.0.1:8007');
     assert.equal(relay.sessions[0].closed, false);
     relay.sessions[0].disconnect();
@@ -325,6 +326,7 @@ async function shouldRestart(code, signal) {
     assert.equal(relay.sessions[3].closed, true);
     markIntentionalTermination(false);
     await startLanguageServer(0, 'test-csrf', { ...options, wsl: null });
+    assert.equal(lastSpawn.env.ANTIGRAVITY_AUTH_SUCCESS_APP, 'antigravity-cli');
     assert.ok(lastSpawn.args.includes('--host_bridge_url=http://127.0.0.1:8005'));
     assert.notEqual(lastSpawn.env.HTTP_PROXY, 'http://127.0.0.1:8007');
     assert.equal(relay.sessions.length, 4);
@@ -390,15 +392,19 @@ exports.forwardEnv = (env, relay) => {
             + bootstrap + "process.stdout.write(wslBootstrap);"
         )
         proxy = "http://127.0.0.1:9"
-        for exports in ("", "export ANTIGRAVITY_AUTH_SUCCESS_APP='antigravity'\nexport HTTP_PROXY='http://corp.example:3128'"):
-            with self.subTest(distro_exports=bool(exports)):
+        for distro_app in (None, "antigravity", "agy-lab"):
+            with self.subTest(distro_app=distro_app):
+                exports = (
+                    f"export ANTIGRAVITY_AUTH_SUCCESS_APP='{distro_app}'\nexport HTTP_PROXY='http://corp.example:3128'"
+                    if distro_app else ""
+                )
                 script = subprocess.run(["node", "-e", render, exports], capture_output=True, text=True, check=True).stdout
                 result = subprocess.run(
                     ["sh", "-c", script, "sh", "-c", 'printf "%s|%s|%s" "$ANTIGRAVITY_AUTH_SUCCESS_APP" "$ANTIGRAVITY_VSCODE_HOST" "$HTTP_PROXY"'],
                     env={"PATH": "/usr/bin:/bin", "HTTP_PROXY": proxy, "AGY_WSL_ENV_EXPORTS": exports},
                     capture_output=True, text=True, check=True,
                 )
-                self.assertEqual(result.stdout, f"agy-lab|1|{proxy}")
+                self.assertEqual(result.stdout, f"antigravity-cli|1|{proxy}")
 
     def test_callback_patch_rejects_unexpected_hook_counts(self):
         for source, expected, found in (("", 1, 0), ("WSL_ENV_EXPORTS_VAR " + WSL_EXEC, 2, 1)):
