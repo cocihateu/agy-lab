@@ -773,6 +773,24 @@ test('reloadActive accepts a trimmed case-insensitive saved target and writes it
   assert.equal(stored().accounts.find(row => row.email === 'current@example.test').value, current);
 });
 
+test('reloadActive drops a stale writer marker but keeps the rest of the saved profile', async t => {
+  const { accounts, slot, seedStore, stored, restart } = fixture(t, { refresh: () => assert.fail('reload must not renew') });
+  // A stopped language server leaves writer_id behind; the next process must not inherit it.
+  const stale = { ...payload('target@example.test', 'old-target'), writer_id: 'previous-writer-fixture',
+    native_metadata: { fixture: true } };
+  const expected = { ...payload('target@example.test', 'old-target'), native_metadata: { fixture: true } };
+  seedStore({ accounts: [{ email: 'target@example.test', value: encoded(stale) }] });
+  slot.value = value('current@example.test', 'native-current');
+  const gate = Promise.withResolvers();
+  restart.gate = gate.promise;
+  const reloading = accounts.reloadActive('target@example.test');
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  await reloading;
+  assert.equal(slot.value, encoded(expected));
+  assert.equal(stored().accounts.find(row => row.email === 'target@example.test').value, encoded(expected));
+});
+
 test('reloadActive treats blank or non-string targets as the current login', async t => {
   const { accounts, slot, restart } = fixture(t);
   slot.value = value('current@example.test');

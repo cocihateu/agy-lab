@@ -109,8 +109,9 @@ async function readCandidate(file) {
 async function stageCandidate(file, refreshToken, savedProfile) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   // The native token source may reuse a near-expiry access token. Force only the staged copy to renew.
-  const token = { ...savedProfile.token, refresh_token: refreshToken, expiry: new Date(1).toISOString() };
-  await fs.writeFile(file, JSON.stringify({ ...savedProfile, token }), { mode: 0o600 });
+  const { writer_id: _writerId, ...profile } = savedProfile;
+  const token = { ...profile.token, refresh_token: refreshToken, expiry: new Date(1).toISOString() };
+  await fs.writeFile(file, JSON.stringify({ ...profile, token }), { mode: 0o600 });
 }
 
 async function stopWorker(child, closed) {
@@ -156,9 +157,10 @@ function verifiedNativeSession(savedProfile, stagedProfile, email) {
   if (email.trim().toLowerCase() !== savedProfile.id_token_email.toLowerCase()) {
     throw accountError('Antigravity 返回的 Google 邮箱与已保存的账号不一致，未切换。');
   }
-  const token = { ...savedProfile.token, refresh_token: stagedProfile.token.refresh_token };
+  const { writer_id: _writerId, ...profile } = savedProfile;
+  const token = { ...profile.token, refresh_token: stagedProfile.token.refresh_token };
   if (!token.expiry && token.access_token) token.expiry = stagedProfile.token.expiry;
-  return { kind: 'verified-native-session', profile: { ...savedProfile, token } };
+  return { kind: 'verified-native-session', profile: { ...profile, token } };
 }
 
 function checkReportedScopes(auth) {
@@ -244,7 +246,8 @@ function createNativeRenewal({ userData, executable, args, legacyFileMode = fals
       return verifiedNativeSession(savedProfile, renewed, userEmail);
     }
     try {
-      return await verifyProfile(renewed, savedProfile.id_token_email, { signal });
+      const { writer_id: _writerId, ...profile } = await verifyProfile(renewed, savedProfile.id_token_email, { signal });
+      return profile;
     } catch (error) {
       if (signal.aborted) throw timedOut();
       throw error;
