@@ -370,6 +370,12 @@ async function downloadVerifiedFile(url, destination, {
     return { path: destination, sha256: actual, size: received };
   } catch (error) {
     try { fs.unlinkSync(temporary); } catch { /* ignore */ }
+    await cancelBody(response);
+    // pipeline() aborts with its own AbortError, hiding a timeout behind it; surface the cause.
+    if ((error?.code === 'ABORT_ERR' || error?.name === 'AbortError') &&
+        transferSignal.aborted && transferSignal.reason instanceof Error) {
+      throw transferSignal.reason;
+    }
     throw error;
   }
 }

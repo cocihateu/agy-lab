@@ -652,3 +652,74 @@ test('createElectronFetch propagates pre-read response stream errors to json() a
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.deepEqual(processErrors, []);
 });
+
+// A transport that ignores the abort signal leaves pipeline() itself as the only abort listener,
+// which is the path that surfaced AbortError instead of TimeoutError on Node 22 in CI.
+function stalledDownload(t) {
+  const streams = [];
+  const state = { cancelled: 0 };
+  const fetchImpl = async () => {
+    const body = new PassThrough();
+    body.write('{"partial":');
+    streams.push(body);
+    body.cancel = async () => {
+      state.cancelled += 1;
+      if (!body.destroyed) body.destroy();
+    };
+    return { ok: true, status: 200, headers: { get: () => null }, body };
+  };
+  t.after(() => {
+    for (const body of streams) {
+      if (!body.destroyed) body.destroy();
+    }
+  });
+  return { fetchImpl, state };
+}
+
+test('downloadVerifiedFile unwraps pipeline abort reason to TimeoutError, preserves AbortError, and cancels response body', async t => {
+  const keepAlive = setTimeout(() => {}, 5000);
+  t.after(() => clearTimeout(keepAlive));
+  const processErrors = trackProcessErrors(t);
+  const dir = makeTempDir(t);
+  const url = 'https://github.com/cocihateu/agy-lab/releases/download/v0.1.0/a.zip';
+
+  // 1. An internal timeout must surface as TimeoutError, like fetch() and response.json() do
+  const timedOut = stalledDownload(t);
+  await assert.rejects(
+    core.downloadVerifiedFile(url, path.join(dir, 'timeout.zip'), {
+      expectedSha256: 'a'.repeat(64), fetchImpl: timedOut.fetchImpl, timeoutMs: 40,
+    }),
+    err => err?.name === 'TimeoutError',
+  );
+  assert.equal(timedOut.state.cancelled, 1);
+  assert.equal(fs.readdirSync(dir).length, 0);
+
+  // 2. An explicit cancellation keeps AbortError
+  const aborted = stalledDownload(t);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(
+    core.downloadVerifiedFile(url, path.join(dir, 'cancelled.zip'), {
+      expectedSha256: 'a'.repeat(64), fetchImpl: aborted.fetchImpl, signal: controller.signal,
+    }),
+    err => err?.name === 'AbortError',
+  );
+  assert.equal(aborted.state.cancelled, 1);
+  assert.equal(fs.readdirSync(dir).length, 0);
+
+  // 3. A non-Error abort reason is never thrown as a bare value
+  const plainReason = stalledDownload(t);
+  const plainController = new AbortController();
+  setTimeout(() => plainController.abort('plain-reason'), 20);
+  await assert.rejects(
+    core.downloadVerifiedFile(url, path.join(dir, 'plain.zip'), {
+      expectedSha256: 'a'.repeat(64), fetchImpl: plainReason.fetchImpl, signal: plainController.signal,
+    }),
+    err => err instanceof Error && err.name === 'AbortError',
+  );
+  assert.equal(plainReason.state.cancelled, 1);
+  assert.equal(fs.readdirSync(dir).length, 0);
+
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(processErrors, []);
+});
