@@ -34,6 +34,50 @@ function agyLabOrchestratorLabel(plannerLabel, executorLabel) {
     return plannerLabel || executorLabel || '';
 }
 
+// The composer button has a fixed height, so the dual-role label drops the
+// provider prefix, the Gemini version and the thinking suffix instead of
+// letting the executor name be clipped away.
+function agyLabCompactModelName(name) {
+    if (!name || name === 'Unavailable') return name || '';
+    let text = String(name).trim();
+    const slash = text.lastIndexOf('/');
+    if (slash >= 0 && slash < text.length - 1) text = text.slice(slash + 1).trim();
+    text = text.replace(/^Gemini\s+\d+(?:\.\d+)?\s+(?!(?:Pro|Flash|Ultra|Nano|Lite)\b)/i, '');
+    text = text.replace(/\s*\((?:Extra\s+High|XHigh|High|Medium|Low|Minimal|Max)\)$/i, '').trim();
+    return text || String(name).trim();
+}
+
+function agyLabCompactTriggerLabel(plannerLabel, executorLabel) {
+    const planner = agyLabCompactModelName(plannerLabel);
+    const executor = agyLabCompactModelName(executorLabel);
+    if (planner && executor) return `${planner} \u2192 ${executor}`;
+    return planner || executor || '';
+}
+
+function agyLabNormalizeTooltipEffort(text) {
+    if (!text) return '';
+    return String(text).replace(/\bExtra\s+High\b/gi, 'Xhigh');
+}
+
+function agyLabOrchestratorTooltip(React, plannerText, executorText) {
+    const planner = agyLabNormalizeTooltipEffort(plannerText);
+    const executor = agyLabNormalizeTooltipEffort(executorText);
+    if (!planner && !executor) return '';
+    if (!React || typeof React.createElement !== 'function') {
+        return [planner && `Planner: ${planner}`, executor && `Executor: ${executor}`].filter(Boolean).join('\n');
+    }
+    const row = (role, value) => React.createElement(
+        'div', null,
+        React.createElement('span', {className: 'opacity-70'}, `${role}: `),
+        value,
+    );
+    return React.createElement(
+        'div', {className: 'flex flex-col gap-0.5 text-left'},
+        planner && row('Planner', planner),
+        executor && row('Executor', executor),
+    );
+}
+
 function agyLabFormatOption(options, value, fallback, format, index, hideEffort) {
     if (value < 0) return 'Unavailable';
     const option = options.find(item => item.value === value) ?? fallback;

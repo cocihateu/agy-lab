@@ -99,7 +99,7 @@ Google 登录模式（`agy-lab mode google`，切回用 `agy-lab mode local`）�
 
 Orchestrator 用数字保存角色选择。Lab 会为停用的模型档位保留原编号，也会避开已见过的官方编号。1200–1650 的编号用完时，新档位会显示「目录已满」。如果在旧版中曾删除连接、隐藏推理档位或调整加速选项，升级后请核对一次规划者和执行者的当前选择。
 
-在模型选择器的 **Orchestrator** 菜单中，可以为当前会话分别点选规划模型（**Orchestrator Model**）和执行模型（**Executor Model**），自定义模式下底栏按钮与菜单行会同时展示「主模型 / 执行模型」（过长自动截断，悬停可看全名）。已点选的角色会随当前会话保存，重新打开会话或重启 Lab 都会恢复；未点选的角色以及新会话仍跟随 **Orchestrator Settings**。菜单里的 **Default (Gemini Pro)** 会让两个角色都使用官方默认值。设置尚未加载或所选模型不可用时，Lab 会提示并暂停发送。
+在模型选择器的 **Orchestrator** 菜单中，可以为当前会话分别点选规划模型（**Orchestrator Model**）和执行模型（**Executor Model**）。自定义模式下，底栏按钮用「规划模型 → 执行模型」的紧凑形式展示（省略 `Orchestrator` 字样与思考档位，例如 `Gemini 4 Neon` 显示为 `Neon`、`ag/deepseek-v4.1-flash` 去掉渠道前缀），悬停可按角色分两行查看完整名称与思考档位（`Extra High` 简写为 `Xhigh`）；菜单行仍展示「规划模型 / 执行模型」。已点选的角色会随当前会话保存，重新打开会话或重启 Lab 都会恢复；未点选的角色以及新会话仍跟随 **Orchestrator Settings**。菜单里的 **Default (Gemini Pro)** 会让两个角色都使用官方默认值。设置尚未加载或所选模型不可用时，Lab 会提示并暂停发送。
 
 ### 请求去向与诊断
 

@@ -177,6 +177,42 @@ def role_menu_condition(match):
 
 
 def patch_trigger_button(source):
+    def replace_trigger(m):
+        react_match = re.search(rf'\(0,({IDENT})\.useMemo\)', m["between"])
+        if not react_match:
+            raise RuntimeError("Unsupported runtime: missing Orchestrator trigger React hook")
+        react = react_match[1]
+        plan, cur_plan, def_plan = m["plan"], m["curPlan"], m["defPlan"]
+        exec_var, plan_idx, fmt = m["exec"], m["planIdx"], m["fmt"]
+        label, pair, tip, is_def = m["label"], m["pair"], m["tip"], m["isDef"]
+        # The composer button has a fixed height: show shortened names without the
+        # reasoning suffix, and keep full names (with Xhigh) for the two-line tooltip.
+        short_plan = f'agyLabFormatOption({plan},{cur_plan},{def_plan},{fmt},{plan_idx},!0)'
+        short_exec = f'agyLabFormatOption({exec_var},agyLabExec,agyLabDefExec,{fmt},agyLabExecIdx,!0)'
+        full_plan = f'agyLabFormatOption({plan},{cur_plan},{def_plan},{fmt},{plan_idx},!1)'
+        full_exec = f'agyLabFormatOption({exec_var},agyLabExec,agyLabDefExec,{fmt},agyLabExecIdx,!1)'
+        trigger = (
+            '((()=>{'
+            f'if({is_def}){{{label}="Orchestrator";{pair}="Default (Gemini Pro)";return;}}'
+            f'const agyPlanShort={short_plan},agyExecShort={short_exec},'
+            f'agyCompact=agyLabCompactTriggerLabel(agyPlanShort,agyExecShort),'
+            f'agyPlanFull={full_plan},agyExecFull={full_exec};'
+            f'{label}=agyCompact||"Orchestrator";{pair}="";'
+            f'{tip}=agyLabOrchestratorTooltip({react},agyPlanFull,agyExecFull);'
+            '})())'
+        )
+        return (
+            f'orchestratorPlanners:{plan},'
+            f'orchestratorExecutors:{exec_var},orchestratorPlannerIndex:{plan_idx},'
+            f'orchestratorDefaultPlanner:{def_plan},orchestratorExecutorIndex:agyLabExecIdx,'
+            f'orchestratorDefaultExecutor:agyLabDefExec,orchestratorPick:{m["pick"]},'
+            f'agyLabShowRoles,contextWindow:{role_menu_condition(m)}'
+            f'{{isServerDefault:{is_def},planner:{cur_plan},executor:agyLabExec}}'
+            f'{m["between"]}'
+            f'{trigger}'
+            f'{m["after"]},{exec_var},agyLabExecIdx,agyLabDefExec,agyLabExec'
+        )
+
     return replace_one(
         source,
         rf'(?<![\w$])orchestratorPlanners:(?P<plan>{IDENT}),'
@@ -189,21 +225,7 @@ def patch_trigger_button(source):
         rf'\((?P=pair)=(?P=plan)\.find\({IDENT}=>{IDENT}\.value===(?P=curPlan)\)\?\?(?P=defPlan)\)\?'
         rf'(?P<fmt>{IDENT})\((?P=pair),(?P=planIdx)(?:,(?P<hide>{IDENT}))?\):""\)'
         rf'(?P<after>:.{{0,400}}?return\{{label:(?P=label),tooltipContent:(?P<tip>{IDENT}),[^}}]+\}}\}},\[[^\]]+)(?=\]\))',
-        lambda m: (
-            f'orchestratorPlanners:{m["plan"]},'
-            f'orchestratorExecutors:{m["exec"]},orchestratorPlannerIndex:{m["planIdx"]},'
-            f'orchestratorDefaultPlanner:{m["defPlan"]},orchestratorExecutorIndex:agyLabExecIdx,'
-            f'orchestratorDefaultExecutor:agyLabDefExec,orchestratorPick:{m["pick"]},'
-            f'agyLabShowRoles,contextWindow:{role_menu_condition(m)}'
-            f'{{isServerDefault:{m["isDef"]},planner:{m["curPlan"]},executor:agyLabExec}}'
-            f'{m["between"]}'
-            f'({m["label"]}="Orchestrator",{m["pair"]}={m["isDef"]}?"Default (Gemini Pro)":'
-            f'agyLabOrchestratorLabel('
-            f'agyLabFormatOption({m["plan"]},{m["curPlan"]},{m["defPlan"]},{m["fmt"]},{m["planIdx"]},{m["hide"] or "false"}),'
-            f'agyLabFormatOption({m["exec"]},agyLabExec,agyLabDefExec,{m["fmt"]},agyLabExecIdx,{m["hide"] or "false"})),'
-            f'{m["isDef"]}||!{m["pair"]}||({m["tip"]}={m["pair"]}))'
-            f'{m["after"]},{m["exec"]},agyLabExecIdx,agyLabDefExec,agyLabExec'
-        ),
+        replace_trigger,
         "Orchestrator trigger button label",
         flags=re.S,
     )

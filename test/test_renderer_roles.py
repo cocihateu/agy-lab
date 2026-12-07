@@ -43,7 +43,7 @@ const eligible=(id,options)=>options.some(option=>option.value===id)?id:0;
 const isCoord=id=>id==="coordinator",isOrch=opt=>opt?.modelId==="coordinator";
 const pickDef=(opts,role)=>opts.find(o=>o.value===(role==="orchestrator"?532:525))??opts[0];
 const buildIdx=opts=>new Map(opts.map(o=>[o.value,o]));
-const fmtOpt=opt=>opt.label;
+const fmtOpt=(opt,_idx,hide)=>hide?opt.label:(opt.effort?`${opt.label} ${opt.effort}`:opt.label);
 const buildRows=opts=>opts.map(option=>({kind:"model",option}));
 const closeMenuHook=()=>()=>{},Sub="Sub",Trig="Trig",Pop="Pop",Item="Item",Sep="Sep",Radio="Radio",RadioItem="RadioItem";
 let providerCtx=null,lastSelected=null;
@@ -204,16 +204,23 @@ class RendererRolesTest(unittest.TestCase):
         self.assertEqual(result["initialRowText"], "Default (Gemini Pro)")
         self.assertEqual(result["execOnlyPick"], "0:1202")
         self.assertEqual(result["execOnlySend"], {"planModel": 532, "planExecuteConfig": {"executionModel": 1202}})
-        self.assertEqual(result["execOnlyTrigger"], {
-            "label": "Orchestrator",
-            "tooltipContent": "Model 532 / Model 1202",
-            "plannerLabel": "Model 532 / Model 1202",
-        })
+        # Custom roles move the compact pair into the primary label and keep the
+        # two-line tooltip in tooltipContent; plannerLabel stays empty.
+        exec_trigger = result["execOnlyTrigger"]
+        self.assertEqual(exec_trigger["label"], "Model 532 \u2192 Model 1202")
+        self.assertEqual(exec_trigger["plannerLabel"], "")
+        self.assertEqual(exec_trigger["tooltipContent"]["type"], "div")
+        exec_rows = exec_trigger["tooltipContent"]["children"]
+        self.assertEqual([row["children"][0]["children"][0] for row in exec_rows],
+                         ["Planner: ", "Executor: "])
+        self.assertEqual([row["children"][1] for row in exec_rows],
+                         ["Model 532", "Model 1202"])
         self.assertEqual(result["menuTitles"], ["Orchestrator Model", "Executor Model"])
         self.assertEqual(result["menuSummaries"], ["Model 532", "Model 1202"])
         self.assertEqual(result["bothPick"], "525:1202")
         self.assertEqual(result["bothSend"], {"planModel": 525, "planExecuteConfig": {"executionModel": 1202}})
-        self.assertEqual(result["bothTrigger"]["plannerLabel"], "Model 525 / Model 1202")
+        self.assertEqual(result["bothTrigger"]["label"], "Model 525 \u2192 Model 1202")
+        self.assertEqual(result["bothTrigger"]["plannerLabel"], "")
         self.assertEqual(result["bothRowText"], "Model 525 / Model 1202")
         self.assertEqual(result["sameSend"], {"planModel": 525})
         self.assertEqual(result["resetPick"], "default")
@@ -256,11 +263,12 @@ class RendererRolesTest(unittest.TestCase):
         self.assertEqual(result["validSend"], {"planModel": 532, "planExecuteConfig": {"executionModel": 1202}})
         for message in result["blocked"]:
             self.assertIn("Orchestrator Settings", message)
-        self.assertEqual(result["triggerWhenMissing"]["plannerLabel"], "Model 532 / Unavailable")
+        self.assertEqual(result["triggerWhenMissing"]["label"], "Model 532 \u2192 Unavailable")
+        self.assertEqual(result["triggerWhenMissing"]["plannerLabel"], "")
         self.assertEqual(result["missingRowText"], "Model 532 / Unavailable")
         self.assertIsNone(result["missingExecSelected"])
         self.assertEqual(result["missingExecSummary"], "Unavailable")
-        self.assertEqual(result["missingGlobalTrigger"]["plannerLabel"], "Model 532 / Unavailable")
+        self.assertEqual(result["missingGlobalTrigger"]["label"], "Model 532 \u2192 Unavailable")
 
     def test_default_selected_before_settings_change_stays_server_managed(self):
         result = run_renderer(patch_source(NATIVE_PICKER + NATIVE_REQUEST), """
@@ -275,9 +283,9 @@ class RendererRolesTest(unittest.TestCase):
         result = run_renderer(patch_source(NATIVE_PICKER + NATIVE_REQUEST), """
             prefs={orchestratorExecutorModel:1202};
             catalog=[];
-            const configured=renderTrigger().plannerLabel;
+            const configured=renderTrigger().label;
             current="525:1202";
-            const pinned=renderTrigger().plannerLabel;
+            const pinned=renderTrigger().label;
             const reason=composer('c1').reason;
             const menu=PickerMenu(findSubmenuProps());
             const disabled=menu.children.slice(1).map(row=>row.children[0].props.disabled);
@@ -285,10 +293,35 @@ class RendererRolesTest(unittest.TestCase):
             console.log(JSON.stringify({configured,pinned,reason,disabled,reset:send()}));
         """)
         self.assertEqual(result["configured"], "Unavailable")
-        self.assertEqual(result["pinned"], "Unavailable / Unavailable")
+        self.assertEqual(result["pinned"], "Unavailable \u2192 Unavailable")
         self.assertIn("Orchestrator Settings", result["reason"])
         self.assertEqual(result["disabled"], [True, True])
         self.assertEqual(result["reset"], {"planModel": 900})
+
+    def test_compact_trigger_strips_prefixes_and_effort_while_tooltip_shows_two_lines(self):
+        result = run_renderer(patch_source(NATIVE_PICKER + NATIVE_REQUEST), """
+            roles.orchestrators=['532'];roles.executors=['1202'];
+            catalog=[
+                {value:532,modelId:'532',label:'Gemini 4 Neon',effort:'Extra High'},
+                {value:1202,modelId:'1202',label:'ag/deepseek-v4.1-flash',effort:'High'},
+            ];
+            prefs={};
+            choose(1202,'executor');
+            choose(532,'planner');
+            const trigger=renderTrigger();
+            const rows=trigger.tooltipContent.children.map(row=>({
+                role:row.children[0].children[0],value:row.children[1],
+            }));
+            console.log(JSON.stringify({label:trigger.label,plannerLabel:trigger.plannerLabel,rows}));
+        """)
+        # The composer button drops the Orchestrator caption, the provider prefix and the
+        # reasoning suffix; the tooltip keeps full names with Extra High shortened to Xhigh.
+        self.assertEqual(result["label"], "Neon \u2192 deepseek-v4.1-flash")
+        self.assertEqual(result["plannerLabel"], "")
+        self.assertEqual(result["rows"], [
+            {"role": "Planner: ", "value": "Gemini 4 Neon Xhigh"},
+            {"role": "Executor: ", "value": "ag/deepseek-v4.1-flash High"},
+        ])
 
     def test_unknown_selection_persistence_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Unsupported runtime"):

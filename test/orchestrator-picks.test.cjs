@@ -6,7 +6,7 @@ const {compileFunction} = require('node:vm');
 
 const source = readFileSync(join(__dirname, '../scripts/orchestrator_picks.js'), 'utf8');
 const loadHelpers = compileFunction(
-    `${source}\nreturn {agyLabParsePick, agyLabEncodePick, agyLabPickRole, agyLabOrchestratorLabel, agyLabFormatOption, agyLabRenderRoleMenu, agyLabRestorePicks};`,
+    `${source}\nreturn {agyLabParsePick, agyLabEncodePick, agyLabPickRole, agyLabOrchestratorLabel, agyLabCompactModelName, agyLabCompactTriggerLabel, agyLabNormalizeTooltipEffort, agyLabOrchestratorTooltip, agyLabFormatOption, agyLabRenderRoleMenu, agyLabRestorePicks};`,
     ['console'],
 );
 const load = report => loadHelpers(report).agyLabRestorePicks;
@@ -165,6 +165,53 @@ test('parses, encodes, and updates planner and executor picks independently', ()
     assert.equal(agyLabFormatOption(options, 9999, options[0], opt => opt.label), 'Neon');
     assert.equal(agyLabFormatOption(options, -1, options[0], opt => opt.label), 'Unavailable');
     assert.equal(agyLabFormatOption(options, 9999, undefined, opt => opt.label), '');
+});
+
+test('shortens the composer label while keeping every model and effort in the tooltip', () => {
+    const {
+        agyLabCompactModelName, agyLabCompactTriggerLabel,
+        agyLabNormalizeTooltipEffort, agyLabOrchestratorTooltip,
+    } = loadHelpers(console);
+
+    // Provider prefixes and Gemini version numbers go away only when a codename follows.
+    assert.equal(agyLabCompactModelName('Gemini 4 Neon'), 'Neon');
+    assert.equal(agyLabCompactModelName('Gemini 4 Hydrogen'), 'Hydrogen');
+    assert.equal(agyLabCompactModelName('ag/deepseek-v4.1-flash'), 'deepseek-v4.1-flash');
+    // Generic tier names keep their family and version so they stay recognizable.
+    assert.equal(agyLabCompactModelName('Gemini 3.1 Pro'), 'Gemini 3.1 Pro');
+    assert.equal(agyLabCompactModelName('Gemini 3 Flash'), 'Gemini 3 Flash');
+    assert.equal(agyLabCompactModelName('Unavailable'), 'Unavailable');
+    assert.equal(agyLabCompactModelName(''), '');
+
+    assert.equal(agyLabCompactTriggerLabel('Gemini 4 Neon', 'ag/deepseek-v4.1-flash'),
+        'Neon \u2192 deepseek-v4.1-flash');
+    assert.equal(agyLabCompactTriggerLabel('Gemini 4 Neon', ''), 'Neon');
+    assert.equal(agyLabCompactTriggerLabel('', ''), '');
+
+    // Only "Extra High" is shortened; the other thinking levels stay as the host reports them.
+    assert.equal(agyLabNormalizeTooltipEffort('Gemini 4 Neon Extra High'), 'Gemini 4 Neon Xhigh');
+    // An already-short level is left untouched rather than rewritten.
+    assert.equal(agyLabNormalizeTooltipEffort('Gemini 4 Neon XHigh'), 'Gemini 4 Neon XHigh');
+    for (const effort of ['Max', 'High', 'Medium', 'Low', 'Minimal']) {
+        assert.equal(agyLabNormalizeTooltipEffort(`Gemini 4 Neon (${effort})`), `Gemini 4 Neon (${effort})`);
+    }
+
+    const React = {
+        createElement: (type, props, ...children) => ({type, props, children}),
+    };
+    const tree = agyLabOrchestratorTooltip(React, 'Gemini 4 Neon Extra High', 'ag/deepseek-v4.1-flash High');
+    assert.equal(tree.type, 'div');
+    assert.equal(tree.props.className, 'flex flex-col gap-0.5 text-left');
+    const [plannerRow, executorRow] = tree.children;
+    assert.equal(plannerRow.children[0].children[0], 'Planner: ');
+    assert.equal(plannerRow.children[1], 'Gemini 4 Neon Xhigh');
+    assert.equal(executorRow.children[0].children[0], 'Executor: ');
+    assert.equal(executorRow.children[1], 'ag/deepseek-v4.1-flash High');
+
+    // Without React (plain string fallback) the two roles stay on separate lines.
+    assert.equal(agyLabOrchestratorTooltip(undefined, 'Gemini 4 Neon Extra High', 'ag/deepseek-v4.1-flash High'),
+        'Planner: Gemini 4 Neon Xhigh\nExecutor: ag/deepseek-v4.1-flash High');
+    assert.equal(agyLabOrchestratorTooltip(undefined, '', ''), '');
 });
 
 test('persists and syncs per-conversation executor and dual-role picks across windows', async () => {
