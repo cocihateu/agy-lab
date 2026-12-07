@@ -70,7 +70,9 @@ def update_build(source, cache_dir, output_staged, *, zh=False, ssh=True, linux_
     app_name = DISPLAY_NAME + (".app" if sys.platform == "darwin" else "")
 
     emit(json_progress, "build", f"正在构建 AGY Lab {read_lab_version()}（Antigravity {version}）…")
-    with tempfile.TemporaryDirectory(prefix=".agy-update-build-", dir=dist) as directory:
+    # Windows scanners can retain extracted ASAR files, and MAX_PATH cleanup
+    # failures must not turn a published build into a non-zero exit.
+    with tempfile.TemporaryDirectory(prefix=".agy-update-build-", dir=dist, ignore_cleanup_errors=True) as directory:
         built = Path(directory) / app_name
         command = [
             sys.executable,
