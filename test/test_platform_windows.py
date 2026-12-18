@@ -77,6 +77,9 @@ class WindowsVersionTablesTest(unittest.TestCase):
                 self.assertEqual(set(WINDOWS_ARM64_INPUT_SHA256[version]), common)
                 self.assertEqual(set(WINDOWS_INPUT_SHA256[version]),
                                  common | {"bin/agy-desktop-helper.exe", "bin/agy-desktop-rtc.exe"})
+        self.assertEqual(set(WINDOWS_INPUT_SHA256["2.42.0"]),
+                         common | {"bin/agy-desktop-helper.exe", "bin/agy-desktop-rtc.exe"})
+        self.assertIn("2.42.0", WINDOWS_UNPACKED_TREE_SHA256)
 
 
 class InstallerSubjectTest(unittest.TestCase):

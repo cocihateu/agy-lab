@@ -629,6 +629,94 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
         """)
         self.assertEqual(result, [1204, 1206, 1206, 1204, 1204, [532, 1202, 1205], None])
 
+    def test_2420_renderer_contract_end_to_end(self):
+        source = NATIVE_PICKER + MODERN_REQUEST
+        source = source.replace(
+            "const G={Model:{UNSPECIFIED:0,PLACEHOLDER_M7:7}},K={},ic=(_,value)=>value;",
+            'const chrome={i18n:{getMessage:id=>id==="100"?"Loading models":"Native planner"}},scope=()=>void 0,catalogFor=()=>catalog;'
+            '\nlet localDisabled=false;'
+            '\nconst G={Model:{UNSPECIFIED:0,PLACEHOLDER_M7:7}},K={},ic=(_,value)=>value;',
+        )
+        source = source.replace('xhigh:"Extra"', 'xhigh:"Extra High"').replace(
+            "return(Object.hasOwn(effortFallback,a)?effortFallback[a]:void 0)??a}",
+            "return mYc(a)??a}\nconst mYc=a=>Object.hasOwn(effortFallback,a)?effortFallback[a]:void 0;",
+        )
+        start, end = source.index("function renderTrigger(){"), source.index("function renderOrchestratorRow(){")
+        source = source[:start] + """function renderTrigger(){
+    renderProvider();
+    var {selectedModel:g,bestOfNConfig:h,effortIndex:k,hideThinkingEffort:l,orchestratorPlanners:m,orchestratorExecutors:n,orchestratorPlannerIndex:p,orchestratorDefaultPlanner:q,orchestratorPick:r,contextWindow:t}=useCtx(),v=isOrch(g)&&m.length>0,M=isOrch(g)&&m.length>0;M=v||M;M=useRoleState(m,M,r,n,M&&isCoord(g?.modelId));var w=M.isServerDefault,x=M.planner,N=v&&!w?m.find(T=>T.value===x)??q:void 0,M=null;var {label:I,tooltipContent:L,effortLabel:aa,hasEffort:Z,plannerLabel:O}=(0,F.useMemo)(()=>{var V=g?.label??"No Model Selected",X="",Y="",ab=!1,ac="",W=[];g&&(v?(V="Orchestrator",ac=w?"Default (Gemini Pro)":N?fmtOpt(N,p,l):""):(V=g.label));return{label:V,tooltipContent:X,effortLabel:Y,hasEffort:ab,plannerLabel:ac}},[g,h,k,l,v,p,w,N]);
+    return {label:I,tooltipContent:L,plannerLabel:O};
+}
+""" + source[end:]
+        start, end = source.index("function renderOrchestratorRow(){"), source.index("function findSubmenuProps(){")
+        source = source[:start] + """function renderOrchestratorRow(){
+    renderProvider();
+    var a=selected(),{setSelectedModel:b,selectedModel:c,bestOfNConfig:d,effortIndex:f,hideThinkingEffort:g,orchestratorPlanners:h,orchestratorExecutors:k,orchestratorPlannerIndex:l,orchestratorDefaultPlanner:m,orchestratorPick:n,contextWindow:p}=useCtx(),q=isOrch(a)&&h.length>0,r=isOrch(c),t=r&&c&&!c.disabled?c:a,v=q&&isCoord(t.modelId),st=useRoleState(h,q,n,k,v),w=st.defaultPlanner,x=st.isSettingsCustom,y=st.isServerDefault,z=st.planner,A=st.setOverride,B=(0,F.useMemo)(()=>q?buildRows(h,l):[],[q,h,l]);
+    st=null;
+    var u={kind:q?"orchestrator":"model",orchestratorActive:r,keptRow:t},ea=q?h.find(ha=>ha.value===w)??m:void 0,J=q&&A&&!y?h.find(ha=>ha.value===z)??ea:void 0,I,L;
+    if(u.kind==="orchestrator"&&A){r=u.orchestratorActive;let t=u.keptRow;I=chrome.i18n.getMessage("101");I=y?"Default (Gemini Pro)":J?fmtOpt(J,l,g):I;L=()=>{A(x?"default":G.Model.UNSPECIFIED);b(t)};return F.createElement(Sub,{title:"Orchestrator"},F.createElement(Trig,{selected:r,"data-testid":"model-selector-orchestrator","data-model-label":"Orchestrator",onDesktopClick:()=>{b(t)}},F.createElement("span",null,"Orchestrator"),F.createElement("span",{"data-testid":"model-selector-orchestrator-model",className:"min-w-0"},I),F.createElement("span",null,"New")),F.createElement(Pop,{side:"right",align:"start",className:"min-w-56"},F.createElement(PickerMenu,{rows:B,index:l,selected:r?J:void 0,defaultOption:v?{selected:r&&y,onPick:L}:void 0,defaultModelOption:ea,onPick:ha=>{ha=ha.value;A((v?x&&ha===ea?.value:ha===ea?.value)?G.Model.UNSPECIFIED:ha);b(t)},submenuCollisionBoundary:"viewport",hideThinkingEffort:g,veKey:"v211"})))}
+}
+""" + source[end:]
+        start, end = source.index("function request(a,b=!0,c){"), source.index("let revision=1,settingsAvailable=true")
+        source = source[:start] + """function request(a,b=!0,c){var d=selected(a,c)?.modelId,f=host().settings?.isVisible("orchestratorModel")??!1;
+    var m=b&&f,n=current,p=pref("orchestratorModel",m)??G.Model.UNSPECIFIED,
+    q=pref("orchestratorExecutorModel",m)??G.Model.UNSPECIFIED,r=scope(a,c),t=read(y=>m?catalogFor(y,r):emptyArr),u=roles;b=(0,F.useMemo)(()=>{
+    if(m){{let A=choices(t,"orchestrator",u),C=choices(t,"executor",u),z=532,B=525;if(n==="default")var y={planner:G.Model.UNSPECIFIED,executor:G.Model.UNSPECIFIED,defaultPlanner:z,defaultExecutor:B};else y=eligible(n,A),y={planner:y!==G.Model.UNSPECIFIED?y:eligible(p,A),executor:eligible(q,C),defaultPlanner:z,defaultExecutor:B}}y=pair(d,y)}else y=void 0;return y},[m,d,t,n,p,q,u]);var v=b?.planModel,w=b?.executionModel;return(0,F.useMemo)(()=>v===void 0?void 0:w===void 0?{planModel:v}:{planModel:v,executionModel:w},[v,w])}
+""" + source[end:]
+        start, end = source.index("function composer(a){"), source.index("function send({config:c,getLiveConfig:f}){")
+        source = source[:start] + """function composer(a){
+    const workspaceReason=missingWorkspace?"The selected project can't be found.":void 0;
+    const on=true,h=undefined,{config:Eb,orchestratorRequest:tc}=resolveConfig(a,{orchestratorModels:on,fallbackConversationId:h}),restricted=false,otherReason=void 0,localReason="Local disabled",disabled=false,loading=chrome.i18n.getMessage("100"),empty=void 0,reason=restricted?otherReason:localDisabled?localReason:disabled?empty:workspaceReason??empty??(machineLoading?loading:void 0),{dismissed:done}={};
+    return {reason};
+}
+""" + source[end:]
+        result = run_renderer(patch_source(source), """
+            roles.orchestrators=['gemini-plan'];roles.executors=['gemini-exec'];
+            catalog=[
+                {value:525,modelId:'gemini-exec',label:'Gemini Exec'},
+                {value:532,modelId:'gemini-plan',label:'Gemini Plan',effort:'Extra High'},
+                {value:1202,modelId:'agy-ext-worker',label:'ag/worker',effort:'High'},
+                {value:1203,modelId:'agy-ext--exec-worker',label:'ag/worker',effort:'High'},
+            ];
+            prefs={orchestratorModel:532,orchestratorExecutorModel:1202};
+            const formatXhigh=formatEffort('xhigh',null,null);
+            const provider=renderProvider();
+            const visiblePlanners=provider.orchestratorPlanners.map(o=>o.value);
+            const visibleExecutors=provider.orchestratorExecutors.map(o=>o.value);
+            const sent=send(resolveConfig('c1'));
+            const trigger=renderTrigger();
+            const triggerRows=trigger.tooltipContent.children.map(row=>[row.children[0].children[0],row.children[1]]);
+            const rowText=renderOrchestratorRow().children[0].children[1].children[0];
+            current=-1;
+            const missingMenu=findSubmenuProps();
+            const missingRow=renderOrchestratorRow().children[0].children[1].children[0];
+            const missingReason=composer('c1').reason;
+            current=0;
+            machineLoading=true;
+            const loadingReason=composer('c1').reason;
+            machineLoading=false;localDisabled=true;
+            const localReason=composer('c1').reason;
+            console.log(JSON.stringify({formatXhigh,visiblePlanners,visibleExecutors,sent,
+                triggerLabel:trigger.label,triggerPlanner:trigger.plannerLabel,triggerRows,rowText,
+                missingSelected:missingMenu.selected??null,missingRow,missingReason,loadingReason,localReason}));
+        """)
+        self.assertEqual(result["formatXhigh"], "Xhigh")
+        self.assertEqual(result["visiblePlanners"], [532, 1202])
+        self.assertEqual(result["visibleExecutors"], [525, 1202])
+        self.assertEqual(result["sent"], {"revision": 1, "planModel": 532, "executionModel": 1203})
+        self.assertEqual(result["triggerLabel"], "Gemini Plan \u2192 worker")
+        self.assertEqual(result["triggerPlanner"], "")
+        self.assertEqual(result["triggerRows"], [
+            ["Planner: ", "Gemini Plan Xhigh"],
+            ["Executor: ", "ag/worker High"],
+        ])
+        self.assertEqual(result["rowText"], "Gemini Plan Xhigh")
+        self.assertIsNone(result["missingSelected"])
+        self.assertEqual(result["missingRow"], "Unavailable / Unavailable")
+        self.assertIn("Orchestrator Settings", result["missingReason"])
+        self.assertEqual(result["loadingReason"], "Loading models")
+        self.assertEqual(result["localReason"], "Local disabled")
+
     def test_unknown_selection_persistence_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Unsupported runtime"):
             patch_source(NATIVE_PICKER)

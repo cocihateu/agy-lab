@@ -15,7 +15,7 @@ import struct
 from pathlib import Path
 
 from bundle_gemini_env import _image
-from bundle_gemini_layouts import ARM64, LAYOUTS, X64, FarAdapter
+from bundle_gemini_layouts import ARM64, LAYOUTS, X64, FarAdapter, SectionAdapter
 from bundle_login import _arm64_load_address
 
 
@@ -155,6 +155,16 @@ def patch_gemini_executor(binary_path, platform, arch, version):
             image.append_executable_section(b".labexec", code, expected_va=pad.section)
             image.write_rva(pad.veneer, veneer)
             for rva, data in native_edits:
+                image.write_rva(rva, data)
+            return
+        if isinstance(pad, SectionAdapter):
+            if (platform, arch) != ("win32", "x64"):
+                raise ValueError(f"section adapter is only supported on win32 x64: {platform} {arch}")
+            edits = _x64_edits(pad.section, lookup[0], execution[0], wrapper)
+            code = bytes(edits[0][1])
+            image.check_append_executable_section(len(code), expected_va=pad.section)
+            image.append_executable_section(b".labexec", code, expected_va=pad.section)
+            for rva, data in edits[1:]:
                 image.write_rva(rva, data)
             return
         build = _arm_edits if arch == "arm64" else _x64_edits

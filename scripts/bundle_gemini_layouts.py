@@ -10,6 +10,12 @@ class FarAdapter:
     section: int
 
 
+@dataclass(frozen=True)
+class SectionAdapter:
+    """x86-64 adapter placed in an appended executable section (within rel32 range)."""
+    section: int
+
+
 # File-backed executable alignment padding (or FarAdapter), then (RVA, size, sha256) for
 # model_config.GetModelInfoFromKeyWithContext and planexecute.phaseTool.executionConfig-fm.
 LAYOUTS = {
@@ -126,6 +132,10 @@ LAYOUTS = {
     ('win32', 'x64', '2.41.2'): (0x4818410,
         (0x14D2940, 0x180, "bde619b9cb3363d4ca3ba879569257bc8e12848a4aba21b4cb7de5383bf64817"),
         (0x30EE2A0, 0x80, "71aa314274f0ec7a52d31cdc22aa6fe5b4e31787212b14eacd6edc8a6e51ae30"),
+    ),
+    ('win32', 'x64', '2.42.0'): (SectionAdapter(0xF0B3000),
+        (0x1514720, 0x180, "1e27ecd961b9922abdce55d6f9425b93d8a29eafed7fea93325260f98cbdf8ea"),
+        (0x3238EC0, 0x80, "ed9d5a0a5c0bab686a472d7ada2d314b3374659f670d35dd713fbe82fd1df165"),
     ),
 }
 

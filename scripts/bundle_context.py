@@ -109,6 +109,12 @@ WINDOWS_X64_CAP_PATCHES = {
         cap_rva=0x1A7378D,
         original_hex=WINDOWS_CAP_ORIGINAL,
     ),
+    "2.42.0": X64ContextCapPatch(
+        sequence_rva=0x1AC747E,
+        sequence_hex=WINDOWS_CAP_SEQUENCE,
+        cap_rva=0x1AC748D,
+        original_hex=WINDOWS_CAP_ORIGINAL,
+    ),
 }
 
 

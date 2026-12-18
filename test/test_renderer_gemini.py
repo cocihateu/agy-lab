@@ -116,6 +116,27 @@ class GeminiRendererTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Gemini request settings"):
             patch_gemini_models(SOURCE.replace("q&&p", "p&&q"))
 
+    def test_2420_uses_prescoped_role_catalogue_and_multiline_billing_note(self):
+        source = SOURCE.replace(
+            "if(!f()){return m}", "if(!(f()||0<0)){return m}",
+        ).replace(
+            "r=read(local),t=flags;", "r=scope(a,c),t=read(y=>m?catalog(y,\nr):empty),u=flags;",
+        ).replace(
+            'const message="Using your Gemini API key";',
+            'let message,manage;true&&(message=chrome.i18n.getMessage("1"),\nmanage=chrome.i18n.getMessage("2"));'
+            'const marker="model-selector-api-key-note";',
+        )
+        scenario = CHECK.replace(
+            "const state={}",
+            'const chrome={i18n:{getMessage:()=>"Using your Gemini API key"}},empty=[];\nconst state={}',
+        ).replace(
+            "remote=()=>({visibleModelConfigs:[{value:2200,modelId:'remote'}]})",
+            "remote=()=>[{value:2200,modelId:'remote'}]",
+        )
+        result = subprocess.run(["node", "-"], input=patch_gemini_models(source) + scenario,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_2411_preserves_manual_refresh_and_uses_cached_catalogue_for_lab(self):
         source = SOURCE.replace(
             "getUserStatus:async()=>g(u=>u.getUserStatus(Dc(Afa,{})))",

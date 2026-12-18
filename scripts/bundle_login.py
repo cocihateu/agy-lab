@@ -614,6 +614,35 @@ WINDOWS_X64_LAYOUTS = {
             X64Pointer(0x52A0EE0, "byok", "authstore.NewGeminiAPIKeyStore"),
         ),
     ),
+    "2.42.0": X64Layout(
+        cave_rva=0x400, account_rva=0x400, fallback_rva=0x40C,
+        plugin_rva=0x415, byok_rva=0x429, unified_rva=0x43A,
+        original_account_rva=0x4CAFD81, original_fallback_rva=0x4C4ECCB,
+        original_plugin_rva=0x4D5FC04, original_byok_rva=0x4D25DC8, original_unified_rva=0x4D5EDEA,
+        loads=(
+            X64LeaPatch(0x2509751, "488d0529667a02", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x250977B, "488d05ff657a02", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x25097BF, "488d0dbb657a02", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x250995B, "488d1588548502", "unified", "authclient.NewAuthClient"),
+            X64LeaPatch(0x1049B06, "488d157462c603", "account", "authstore.pluginFallbackPath"),
+            X64LeaPatch(0x104A006, "488d15745dc603", "account", "authstore.geminiAPIKeyFallbackPath"),
+            X64LeaPatch(0x104B6D1, "488d15a946c603", "account", "authstore.scopeFilePath"),
+            X64LeaPatch(0x13208B1, "488d15c9f49803", "account", "sandboxproxy.defaultNeedsAuthCachePath"),
+            X64LeaPatch(0x246753A, "488d158a777e02", "fallback", "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LeaPatch(0x24BA765, "488d155f457902", "fallback", "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LeaPatch(0x24C4787, "488d153da57802", "fallback", "codeassistclient.DefaultTokenFilePath"),
+            X64LeaPatch(0x1049759, "488d1da464d103", "plugin", "authstore.keychainAvailable"),
+        ),
+        length_loads=(
+            X64LengthPatch(0x246752E, "48c78424b000000007000000", 8, "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LengthPatch(0x24BA759, "48c784248000000007000000", 8, "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LengthPatch(0x24C477E, "48c744244007000000", 5, "codeassistclient.DefaultTokenFilePath"),
+        ),
+        pointers=(
+            X64Pointer(0x56CC590, "plugin", "authstore.newUnscopedPluginAuthStore"),
+            X64Pointer(0x56CC5A0, "byok", "authstore.NewGeminiAPIKeyStore"),
+        ),
+    ),
 }
 
 

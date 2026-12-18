@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from bundle_gemini_env import ENV_LOADS
 from bundle_gemini_exec import _arm_branch, _arm_edits, _arm_far_edits, _x64_edits, patch_gemini_executor
-from bundle_gemini_layouts import ARM64, LAYOUTS, X64, FarAdapter
+from bundle_gemini_layouts import ARM64, LAYOUTS, X64, FarAdapter, SectionAdapter
 from bundle_login import PE64Image, PE_MACHINE_ARM64, _adrp_add_target, strip_pe_signature
 from test_bundle_wsl import make_elf
 from test_bundle_login_windows import make_pe
@@ -72,6 +72,41 @@ def make_pe_arm64_fixture(*, with_certificate=True):
     return data
 
 
+def make_pe_x64_section_fixture(*, with_certificate=True, header_used=False):
+    data = bytearray(0xE00)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, 0x80)
+    data[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", data, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0)
+    optional = 0x98
+    struct.pack_into("<H", data, optional, 0x20B)
+    struct.pack_into("<I", data, optional + 4, 0x1000)    # SizeOfCode
+    struct.pack_into("<I", data, optional + 32, 0x1000)   # SectionAlignment
+    struct.pack_into("<I", data, optional + 36, 0x200)    # FileAlignment
+    struct.pack_into("<I", data, optional + 56, 0x4000)   # SizeOfImage
+    struct.pack_into("<I", data, optional + 60, 0x400)    # SizeOfHeaders
+    struct.pack_into("<I", data, optional + 64, 0x12345678)
+    struct.pack_into("<I", data, optional + 108, 16)
+    section_table = optional + 0xF0
+
+    def add_section(index, name, va, vs, ro, rs, chars):
+        offset = section_table + index * 40
+        data[offset:offset + 8] = name.ljust(8, b"\0")
+        struct.pack_into("<IIII", data, offset + 8, vs, va, rs, ro)
+        struct.pack_into("<I", data, offset + 36, chars)
+
+    add_section(0, b".text", 0x1000, 0x800, 0x400, 0x800, 0x60000020)
+    add_section(1, b".rdata", 0x3000, 0x200, 0xC00, 0x200, 0x40000040)
+    if header_used:
+        data[section_table + 2 * 40] = 1
+    if with_certificate:
+        cert_offset = len(data)
+        payload = b"CERTIFICATE-TEST!"
+        struct.pack_into("<II", data, optional + 112 + 4 * 8, cert_offset, len(payload))
+        data.extend(payload)
+    return data
+
+
 class GeminiExecutorTest(unittest.TestCase):
     def test_every_supported_server_returns_to_both_native_functions(self):
         self.assertEqual(set(LAYOUTS), set(ENV_LOADS))
@@ -102,6 +137,9 @@ class GeminiExecutorTest(unittest.TestCase):
                     self.assertEqual(edits[3][0], execution + 0x4C)
                     self.assertEqual(branch_target(*edits[3], "arm64"), pad.veneer + 24)
                     continue
+                if isinstance(pad, SectionAdapter):
+                    self.assertEqual((key[0], arch), ("win32", "x64"))
+                    pad = pad.section
                 if arch == "arm64":
                     edits = _arm_edits(pad, lookup, execution, bytes(size))
                     load, resume, barrier, switch, cleanup = 0x2c, 0x18, 0x1c, 0x38, 0x50
@@ -119,6 +157,53 @@ class GeminiExecutorTest(unittest.TestCase):
                 self.assertEqual(branch_target(*edits[-1], arch), pad + switch)
                 self.assertEqual(branch_target(pad + 0x114, code[0x114:], arch), execution + cleanup)
                 self.assertEqual(edits[-1][0] + len(edits[-1][1]), execution + cleanup)
+
+    def test_section_adapter_appends_labexec_and_strips_certificate(self):
+        payload = make_pe_x64_section_fixture()
+        lookup_bytes = bytes(payload[0x400 + 0x200:0x400 + 0x260])
+        execution_bytes = bytes(payload[0x400 + 0x300:0x400 + 0x380])
+        pad = SectionAdapter(0x4000)
+        lookup_layout = (0x1200, len(lookup_bytes), hashlib.sha256(lookup_bytes).hexdigest())
+        execution_layout = (0x1300, 0x80, hashlib.sha256(execution_bytes).hexdigest())
+        key = ("win32", "x64", "fixture")
+        dist = Path(__file__).resolve().parents[1] / "dist"
+        dist.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dist) as tmp:
+            binary = Path(tmp) / "language_server.exe"
+            binary.write_bytes(payload)
+            with patch.dict(LAYOUTS, {key: (pad, lookup_layout, execution_layout)}):
+                patch_gemini_executor(binary, *key)
+            patched = binary.read_bytes()
+            expected_code = bytes(_x64_edits(pad.section, 0x1200, 0x1300, execution_bytes)[0][1])
+            self.assertEqual(len(patched), 0x1000)
+            with binary.open("rb") as stream:
+                image = PE64Image(stream)
+                self.assertEqual(image.section_count, 3)
+                self.assertEqual(image.size_of_image, 0x5000)
+                self.assertEqual(image.sections[-1][0], ".labexec")
+                self.assertEqual(image.sections[-1][1], 0x4000)
+                self.assertEqual(image.sections[-1][2], len(expected_code))
+                self.assertEqual(image.sections[-1][4], 0x200)
+                self.assertEqual(image.read_rva(image.sections[-1][1], len(expected_code)), expected_code)
+                stream.seek(image.optional_offset + 64)
+                self.assertEqual(struct.unpack("<I", stream.read(4))[0], 0)
+                stream.seek(image.certificate_directory_offset)
+                self.assertEqual(struct.unpack("<II", stream.read(8)), (0, 0))
+            strip_pe_signature(binary)
+            self.assertEqual(binary.read_bytes(), patched)
+        for name, bad_payload, bad_pad, message in (
+            ("header slot occupied", make_pe_x64_section_fixture(header_used=True),
+             SectionAdapter(0x4000), "section header slot"),
+            ("size_of_image mismatch", make_pe_x64_section_fixture(),
+             SectionAdapter(0x5000), "SizeOfImage"),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                binary = Path(tmp) / "language_server.exe"
+                binary.write_bytes(bad_payload)
+                with patch.dict(LAYOUTS, {key: (bad_pad, lookup_layout, execution_layout)}):
+                    with self.assertRaisesRegex(ValueError, message):
+                        patch_gemini_executor(binary, *key)
+                self.assertEqual(binary.read_bytes(), bytes(bad_payload))
 
     def test_far_adapter_appends_labexec_and_strips_certificate(self):
         payload = make_pe_arm64_fixture()

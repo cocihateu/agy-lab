@@ -332,6 +332,7 @@ class ReleaseManifestAndUpdateBuildTest(unittest.TestCase):
                 self.assertIn("2.40.0", manifest["supportedAntigravity"][target])
                 self.assertIn("2.41.1", manifest["supportedAntigravity"][target])
                 self.assertIn("2.41.2", manifest["supportedAntigravity"][target])
+            self.assertIn("2.42.0", manifest["supportedAntigravity"]["win32-x64"])
             self.assertEqual(
                 manifest["assets"][lite.name]["sha256"],
                 hashlib.sha256(lite.read_bytes()).hexdigest(),
