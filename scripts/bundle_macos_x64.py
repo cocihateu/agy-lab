@@ -1,10 +1,9 @@
 """Patch the macOS x64 language server."""
 
-import re
-import struct
 from pathlib import Path
 
 from bundle_base import PROJECT_ROOT
+from bundle_binary import MachOX64Image
 from bundle_context import (
     WINDOWS_CAP_ORIGINAL,
     WINDOWS_CAP_SEQUENCE,
@@ -13,98 +12,6 @@ from bundle_context import (
     patch_x64_cap,
 )
 from bundle_login import X64Layout, X64LeaPatch, X64LengthPatch, X64Pointer, patch_x64_layout
-
-
-class MachOX64Image:
-    BASE = 0x100000000
-
-    def __init__(self, stream):
-        self.stream = stream
-        stream.seek(0)
-        header = stream.read(32)
-        if len(header) != 32 or header[:8] != bytes.fromhex("cffaedfe07000001"):
-            raise ValueError("expected an x86-64 Mach-O language server")
-        command_count, commands_size = struct.unpack_from("<II", header, 16)
-        command_offset = 32
-        commands_end = command_offset + commands_size
-        self.filesz = None
-        self.segments = []
-        self.text_section = None
-        for _ in range(command_count):
-            stream.seek(command_offset)
-            command_header = stream.read(8)
-            if len(command_header) != 8:
-                raise ValueError("truncated Mach-O load commands")
-            command, size = struct.unpack("<II", command_header)
-            if size < 8 or command_offset + size > commands_end:
-                raise ValueError("invalid Mach-O load command size")
-            if command == 0x19:
-                stream.seek(command_offset)
-                segment = stream.read(min(size, 72))
-                if len(segment) < 72:
-                    raise ValueError("truncated Mach-O segment command")
-                vmaddr = struct.unpack_from("<Q", segment, 24)[0]
-                fileoff, filesize = struct.unpack_from("<QQ", segment, 40)
-                self.segments.append((vmaddr - self.BASE, fileoff, filesize))
-                if segment[8:24].rstrip(b"\0") == b"__TEXT":
-                    if vmaddr != self.BASE or fileoff != 0:
-                        raise ValueError("expected Mach-O __TEXT to map file offset zero at 0x100000000")
-                    self.filesz = filesize
-                    self.text_section = self._find_text_section(stream, command_offset, size, segment)
-            command_offset += size
-        if self.filesz is None:
-            raise ValueError("expected a Mach-O __TEXT segment")
-
-    @staticmethod
-    def _find_text_section(stream, command_offset, size, segment):
-        section_count = struct.unpack_from("<I", segment, 64)[0]
-        if 72 + 80 * section_count > size:
-            raise ValueError("truncated Mach-O section table")
-        stream.seek(command_offset + 72)
-        for _ in range(section_count):
-            section = stream.read(80)
-            if section[:16].rstrip(b"\0") == b"__text":
-                address, length = struct.unpack_from("<QQ", section, 32)
-                return address - MachOX64Image.BASE, struct.unpack_from("<I", section, 48)[0], length
-        return None
-
-    def check_range(self, rva, size):
-        if rva < 0 or size < 0 or rva + size > self.filesz:
-            raise ValueError(f"Mach-O file range {rva:#x}+{size:#x} is outside __TEXT")
-
-    def read_rva(self, rva, size):
-        self.check_range(rva, size)
-        self.stream.seek(rva)
-        return self.stream.read(size)
-
-    def write_rva(self, rva, data):
-        self.check_range(rva, len(data))
-        self.stream.seek(rva)
-        self.stream.write(data)
-
-    # Pointers hold absolute addresses at the fixed __TEXT base.
-    def read_address(self, rva):
-        return struct.unpack("<Q", self.read_rva(rva, 8))[0] - self.BASE
-
-    def write_address(self, rva, target_rva):
-        self.write_rva(rva, struct.pack("<Q", self.BASE + target_rva))
-
-    def code_regions(self):
-        if self.text_section is None:
-            raise ValueError("expected a Mach-O __TEXT,__text section")
-        address, offset, length = self.text_section
-        self.stream.seek(offset)
-        yield address, self.stream.read(length)
-
-    def address_slots(self, target_rva):
-        """Addresses of the aligned pointers in any segment that hold `target_rva`."""
-        key = re.compile(re.escape(struct.pack("<Q", self.BASE + target_rva)))
-        slots = []
-        for address, offset, length in self.segments:
-            self.stream.seek(offset)
-            data = self.stream.read(length)
-            slots += [address + match.start() for match in key.finditer(data) if (address + match.start()) % 8 == 0]
-        return slots
 
 
 # The cave is zero padding between __eh_frame and the end of __TEXT.
@@ -176,12 +83,139 @@ MACOS_X64_LAYOUTS = {
             X64Pointer(0x48B7630, "byok", "authstore.NewGeminiAPIKeyStore"),
         ),
     ),
+    "2.39.0": X64Layout(
+        cave_rva=0xA54E900,
+        account_rva=0xA54E900,
+        fallback_rva=0xA54E90C,
+        plugin_rva=0xA54E915,
+        byok_rva=0xA54E929,
+        unified_rva=0xA54E93A,
+        original_account_rva=0x3FBED8B,
+        original_fallback_rva=0x3F5EF4B,
+        original_plugin_rva=0x40692A3,
+        original_byok_rva=0x40319E9,
+        original_unified_rva=0x40699E9,
+        loads=(
+            X64LeaPatch(0x31584F9, "488d058b68e600", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x3158785, "488d05ff65e600", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x31587C9, "488d0dbb65e600", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x3158960, "488d158210f100", "unified", "authclient.NewAuthClient"),
+            X64LeaPatch(0xFE67C6, "488d15be85fd02", "account", "authstore.pluginFallbackPath"),
+            X64LeaPatch(0xFE6CC6, "488d15be80fd02", "account", "authstore.geminiAPIKeyFallbackPath"),
+            X64LeaPatch(0xFE7F11, "488d15736efd02", "account", "authstore.scopeFilePath"),
+            X64LeaPatch(0x1273B91, "488d15f3b1d402", "account", "sandboxproxy.defaultNeedsAuthCachePath"),
+            X64LeaPatch(0x2BBFE60, "488d15e4f03901", "fallback", "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LeaPatch(0x2BFEDCA, "488d157a013601", "fallback", "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LeaPatch(0x2C04C06, "488d153ea33501", "fallback", "codeassistclient.DefaultTokenFilePath"),
+            X64LeaPatch(0xFE6419, "488d1d832e0803", "plugin", "authstore.keychainAvailable"),
+        ),
+        length_loads=(
+            X64LengthPatch(0x2BBFE57, "48c744247007000000", 5, "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LengthPatch(0x2BFEDC1, "48c744244007000000", 5, "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LengthPatch(0x2C04BFD, "48c744244007000000", 5, "codeassistclient.DefaultTokenFilePath"),
+        ),
+        pointers=(
+            X64Pointer(0x4A08090, "plugin", "authstore.newUnscopedPluginAuthStore"),
+            X64Pointer(0x4A080A0, "byok", "authstore.NewGeminiAPIKeyStore"),
+        ),
+    ),
+    "2.40.0": X64Layout(
+        cave_rva=0x8DC1300, account_rva=0x8DC1300, fallback_rva=0x8DC130C,
+        plugin_rva=0x8DC1315, byok_rva=0x8DC1329, unified_rva=0x8DC133A,
+        original_account_rva=0x42BC73A, original_fallback_rva=0x425C191,
+        original_plugin_rva=0x4368B71, original_byok_rva=0x43307B6, original_unified_rva=0x4367EC0,
+        loads=(
+            X64LeaPatch(0x213C5CC, "488d0567011802", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x213C5F6, "488d053d011802", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x213C63A, "488d0df9001802", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x213C7D8, "488d15e1b62202", "unified", "authclient.NewAuthClient"),
+            X64LeaPatch(0xE0A306, "488d152d244b03", "account", "authstore.pluginFallbackPath"),
+            X64LeaPatch(0xE0A806, "488d152d1f4b03", "account", "authstore.geminiAPIKeyFallbackPath"),
+            X64LeaPatch(0xE0BED1, "488d1562084b03", "account", "authstore.scopeFilePath"),
+            X64LeaPatch(0x10D1731, "488d1502b01e03", "account", "sandboxproxy.defaultNeedsAuthCachePath"),
+            X64LeaPatch(0x20B0EE1, "488d15a9b21a02", "fallback", "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LeaPatch(0x20F976B, "488d151f2a1602", "fallback", "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LeaPatch(0x21010A7, "488d15e3b01502", "fallback", "codeassistclient.DefaultTokenFilePath"),
+            X64LeaPatch(0xE09F59, "488d1d11ec5503", "plugin", "authstore.keychainAvailable"),
+        ),
+        length_loads=(
+            X64LengthPatch(0x20B0ED8, "48c744247007000000", 5, "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LengthPatch(0x20F9762, "48c744244007000000", 5, "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LengthPatch(0x210109E, "48c744244007000000", 5, "codeassistclient.DefaultTokenFilePath"),
+        ),
+        pointers=(
+            X64Pointer(0x8DD1D30, "plugin", "authstore.newUnscopedPluginAuthStore"),
+            X64Pointer(0x8DD1D40, "byok", "authstore.NewGeminiAPIKeyStore"),
+        ),
+    ),
+    "2.41.1": X64Layout(
+        cave_rva=0x920EF00, account_rva=0x920EF00, fallback_rva=0x920EF0C,
+        plugin_rva=0x920EF15, byok_rva=0x920EF29, unified_rva=0x920EF3A,
+        original_account_rva=0x44FB219, original_fallback_rva=0x449A819,
+        original_plugin_rva=0x45A879E, original_byok_rva=0x456FB20, original_unified_rva=0x45A7A55,
+        loads=(
+            X64LeaPatch(0x21CEE2C, "488d05e6c33202", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x21CEE56, "488d05bcc33202", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x21CEE9A, "488d0d78c33202", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x21CF038, "488d15168a3d02", "unified", "authclient.NewAuthClient"),
+            X64LeaPatch(0xE4A7E6, "488d152c0a6b03", "account", "authstore.pluginFallbackPath"),
+            X64LeaPatch(0xE4ACE6, "488d152c056b03", "account", "authstore.geminiAPIKeyFallbackPath"),
+            X64LeaPatch(0xE4C3B1, "488d1561ee6a03", "account", "authstore.scopeFilePath"),
+            X64LeaPatch(0x111EE51, "488d15c1c33d03", "account", "sandboxproxy.defaultNeedsAuthCachePath"),
+            X64LeaPatch(0x2137DC1, "488d15512a3602", "fallback", "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LeaPatch(0x21847AB, "488d1567603102", "fallback", "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LeaPatch(0x218E6C7, "488d154bc13002", "fallback", "codeassistclient.DefaultTokenFilePath"),
+            X64LeaPatch(0xE4A439, "488d1d5ee37503", "plugin", "authstore.keychainAvailable"),
+        ),
+        length_loads=(
+            X64LengthPatch(0x2137DB8, "48c744247007000000", 5, "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LengthPatch(0x21847A2, "48c744244007000000", 5, "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LengthPatch(0x218E6BE, "48c744244007000000", 5, "codeassistclient.DefaultTokenFilePath"),
+        ),
+        pointers=(
+            X64Pointer(0x921F030, "plugin", "authstore.newUnscopedPluginAuthStore"),
+            X64Pointer(0x921F040, "byok", "authstore.NewGeminiAPIKeyStore"),
+        ),
+    ),
+    "2.41.2": X64Layout(
+        cave_rva=0x920DF00, account_rva=0x920DF00, fallback_rva=0x920DF0C,
+        plugin_rva=0x920DF15, byok_rva=0x920DF29, unified_rva=0x920DF3A,
+        original_account_rva=0x44FABD9, original_fallback_rva=0x449A1D9,
+        original_plugin_rva=0x45A815E, original_byok_rva=0x456F4E0, original_unified_rva=0x45A7415,
+        loads=(
+            X64LeaPatch(0x21CE8AC, "488d0526c33202", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x21CE8D6, "488d05fcc23202", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x21CE91A, "488d0db8c23202", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x21CEAB8, "488d1556893d02", "unified", "authclient.NewAuthClient"),
+            X64LeaPatch(0xE4A7E6, "488d15ec036b03", "account", "authstore.pluginFallbackPath"),
+            X64LeaPatch(0xE4ACE6, "488d15ecfe6a03", "account", "authstore.geminiAPIKeyFallbackPath"),
+            X64LeaPatch(0xE4C3B1, "488d1521e86a03", "account", "authstore.scopeFilePath"),
+            X64LeaPatch(0x111EE51, "488d1581bd3d03", "account", "sandboxproxy.defaultNeedsAuthCachePath"),
+            X64LeaPatch(0x21378C1, "488d1511293602", "fallback", "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LeaPatch(0x21842AB, "488d15275f3102", "fallback", "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LeaPatch(0x218E1C7, "488d150bc03002", "fallback", "codeassistclient.DefaultTokenFilePath"),
+            X64LeaPatch(0xE4A439, "488d1d1edd7503", "plugin", "authstore.keychainAvailable"),
+        ),
+        length_loads=(
+            X64LengthPatch(0x21378B8, "48c744247007000000", 5, "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LengthPatch(0x21842A2, "48c744244007000000", 5, "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            X64LengthPatch(0x218E1BE, "48c744244007000000", 5, "codeassistclient.DefaultTokenFilePath"),
+        ),
+        pointers=(
+            X64Pointer(0x921E030, "plugin", "authstore.newUnscopedPluginAuthStore"),
+            X64Pointer(0x921E040, "byok", "authstore.NewGeminiAPIKeyStore"),
+        ),
+    ),
 }
 
 MACOS_X64_CAP_PATCHES = {
     "2.36.0": X64ContextCapPatch(sequence_rva=0x179C87E, sequence_hex=WINDOWS_CAP_SEQUENCE, cap_rva=0x179C88D, original_hex=WINDOWS_CAP_ORIGINAL),
     "2.37.0": X64ContextCapPatch(sequence_rva=0x179DEFE, sequence_hex=WINDOWS_CAP_SEQUENCE, cap_rva=0x179DF0D, original_hex=WINDOWS_CAP_ORIGINAL),
     "2.38.0": X64ContextCapPatch(sequence_rva=0x17DDFFE, sequence_hex=WINDOWS_CAP_SEQUENCE, cap_rva=0x17DE00D, original_hex=WINDOWS_CAP_ORIGINAL),
+    "2.39.0": X64ContextCapPatch(sequence_rva=0x1714F1E, sequence_hex=WINDOWS_CAP_SEQUENCE, cap_rva=0x1714F2D, original_hex=WINDOWS_CAP_ORIGINAL),
+    "2.40.0": X64ContextCapPatch(sequence_rva=0x17AB6FE, sequence_hex=WINDOWS_CAP_SEQUENCE, cap_rva=0x17AB70D, original_hex=WINDOWS_CAP_ORIGINAL),
+    "2.41.1": X64ContextCapPatch(sequence_rva=0x1819C3E, sequence_hex=WINDOWS_CAP_SEQUENCE, cap_rva=0x1819C4D, original_hex=WINDOWS_CAP_ORIGINAL),
+    "2.41.2": X64ContextCapPatch(sequence_rva=0x1819C3E, sequence_hex=WINDOWS_CAP_SEQUENCE, cap_rva=0x1819C4D, original_hex=WINDOWS_CAP_ORIGINAL),
 }
 
 

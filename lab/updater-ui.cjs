@@ -1,6 +1,6 @@
 'use strict';
 
-const { formatBytes, isAllowedReleasePage } = require('./update-core.cjs');
+const { compareVersions, formatBytes, isAllowedReleasePage } = require('./update-core.cjs');
 
 const UpdateState = Object.freeze({
   Idle: 'idle',
@@ -11,15 +11,21 @@ const UpdateState = Object.freeze({
   Ready: 'ready',
 });
 
-function displayTargetVersion(evaluation) {
+function displayTargetVersion(evaluation, { includeOfficialUpgrade = false } = {}) {
   if (!evaluation) return '';
-  if (evaluation.targetAg && evaluation.targetAg !== evaluation.currentAg) {
-    return `v${evaluation.targetLab} / ${evaluation.targetAg}`;
+  const ag = includeOfficialUpgrade && evaluation.officialUpdateAvailable && evaluation.latestSupportedAg
+    ? evaluation.latestSupportedAg
+    : evaluation.targetAg;
+  if (ag && ag !== evaluation.currentAg) {
+    return `v${evaluation.targetLab} / ${ag}`;
   }
   return `v${evaluation.targetLab}`;
 }
 
-function menuLabelFor(state) {
+function menuLabelFor(state, { waitingTargetAg = null } = {}) {
+  if (waitingTargetAg) {
+    return { label: `等待原版升级 (${waitingTargetAg})…`, enabled: true };
+  }
   const version = state?.update?.version;
   switch (state?.type) {
     case UpdateState.CheckingForUpdates:
@@ -106,6 +112,27 @@ function createNativeDialogs({ dialog, shell, getParentWindow }) {
       });
       if (response === 0) openRelease(evaluation.release.releaseUrl);
     },
+    showSourceDowngrade({ currentAg, localAntigravityVersion }) {
+      return show({
+        type: 'warning',
+        title: '已暂停更新',
+        message: `本机原版 Antigravity ${localAntigravityVersion} 低于当前 Lab 使用的 ${currentAg}`,
+        detail: `更新会导致内核降级。请先将原版更新到 Lab 支持的 ${currentAg} 或更高版本，再检查更新。`,
+        buttons: ['确定'],
+      });
+    },
+    async showSourceArchMismatch(evaluation) {
+      const { response } = await show({
+        type: 'warning',
+        title: '原版架构不匹配',
+        message: `本机原版 Antigravity 为 ${evaluation.sourceArch}，与当前 Antigravity Lab（${evaluation.currentArch}）不一致`,
+        detail: '为避免跨架构覆盖当前安装，内置更新已暂停。请安装同架构的原版 Antigravity，或前往发布页手动安装对应架构的 Lab。',
+        buttons: ['查看发布页', '确定'],
+        defaultId: 1,
+        cancelId: 1,
+      });
+      if (response === 0) openRelease(evaluation.release.releaseUrl);
+    },
     async showManualRequired(release, detail = '此版本需要从 GitHub Release 下载安装包手动更新。') {
       const { response } = await show({
         type: 'info',
@@ -172,13 +199,92 @@ function createNativeDialogs({ dialog, shell, getParentWindow }) {
       if (response === 1) openRelease(evaluation.release.releaseUrl);
       return response === 0;
     },
+    async promptOfficialUpgrade(evaluation, { canLaunchOfficial = true } = {}) {
+      const latestAg = evaluation.latestSupportedAg;
+      const localAg = evaluation.localAntigravityVersion || evaluation.currentAg || '未知';
+      const isLabNewer = Boolean(evaluation.targetLab && compareVersions(evaluation.targetLab, evaluation.currentLab) > 0);
+      const message = isLabNewer
+        ? `新版 Lab 已适配 Antigravity ${latestAg}，你本机原版是 ${localAg}`
+        : `当前 AGY Lab v${evaluation.currentLab} 已适配 Antigravity ${latestAg}，你本机原版是 ${localAg}`;
+      const summary = isLabNewer ? formatReleaseSummary(evaluation.release?.notes) : '';
+      let guidance;
+      if (evaluation.sourceDowngrade) {
+        guidance = `当前 Lab 使用 Antigravity ${evaluation.currentAg}。为避免内核降级，请先将本机原版升级至 ${latestAg}。`;
+      } else if (evaluation.canUpdateLabOnly) {
+        guidance = `目标版本：AGY Lab v${evaluation.targetLab}（当前 v${evaluation.currentLab}）`;
+      } else if (evaluation.sourceSupported === false) {
+        guidance = `新版 AGY Lab v${evaluation.targetLab} 已不再支持原版 ${localAg}，需先升级原版至 ${latestAg}。`;
+      } else if (evaluation.sshServerMismatch) {
+        const sshVer = evaluation.release?.sshServerVersion || latestAg;
+        guidance = `当前版本启用了 SSH/WSL，发布包内置语言服务为 ${sshVer}，需先升级原版至 ${latestAg}。`;
+      }
+      const action = canLaunchOfficial ? '打开原版 Antigravity 更新' : '我将手动更新原版';
+      const instructions = canLaunchOfficial
+        ? '请在原版中完成更新，Lab 检测到更新后会自动构建新版本。'
+        : `请自行打开你信任的原版 Antigravity 并完成更新。Lab 只监控以下安装：\n${evaluation.localSource?.path || ''}`;
+      const uiCompatWarning = evaluation.latestAgZhIncompatible
+        ? `注意：新版中文补丁暂未适配 Antigravity ${latestAg}，升级原版后将只能以英文界面构建。`
+        : (evaluation.latestAgPowertoolsIncompatible
+          ? `注意：新版 Agy Powertools 暂未适配 Antigravity ${latestAg}，升级原版后将只能以英文界面构建。`
+          : '');
+      const detail = [guidance, instructions, uiCompatWarning, summary ? `\n${summary}` : ''].filter(Boolean).join('\n');
+      const buttons = evaluation.canUpdateLabOnly ? [action, '暂不升级原版，仅更新 Lab', '稍后'] : [action, '稍后'];
+      const { response } = await show({
+        type: 'info',
+        title: '更新 Antigravity Lab',
+        message,
+        detail,
+        buttons,
+        defaultId: 0,
+        cancelId: buttons.length - 1,
+      });
+      if (response === 0) return 'launch-official';
+      if (response === 1 && evaluation.canUpdateLabOnly) return 'lab-only';
+      return 'cancel';
+    },
+    async promptWaitingOfficialUpdate(watchState, { canLaunchOfficial = true } = {}) {
+      const current = watchState.observedVersion || watchState.initialVersion || '未知';
+      const settling = Boolean(
+        watchState.observedVersion && watchState.targetAg &&
+        compareVersions(watchState.observedVersion, watchState.targetAg) >= 0,
+      );
+      const detail = settling
+        ? `已检测到本机原版更新至 ${current}，正在确认文件写入稳定，稍后会自动接力构建新版本。`
+        : `当前检测到本机原版为 ${current}。请在原版应用中完成更新，Lab 检测到目标版本后会自动构建新版本。\n${watchState.sourcePath || ''}`;
+      const buttons = canLaunchOfficial ? ['继续等待', '再次打开原版', '停止等待'] : ['继续等待', '停止等待'];
+      const { response } = await show({
+        type: 'info',
+        title: '正在等待原版更新',
+        message: `正在等待本机原版 Antigravity 更新至 ${watchState.targetAg}`,
+        detail,
+        buttons,
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (canLaunchOfficial && response === 1) return 'relaunch';
+      if (response === buttons.length - 1) return 'stop';
+      return 'continue';
+    },
     async promptZhIncompatible(evaluation) {
       const { response } = await show({
         type: 'warning',
         title: '中文界面暂未适配',
         message: `AGY Lab v${evaluation.release.labVersion} 的中文补丁暂未适配 Antigravity ${evaluation.targetAg}`,
-        detail: '可以暂缓更新等待汉化适配，或先以英文界面更新。',
-        buttons: ['暂缓更新', '以英文界面更新', '查看发布说明'],
+        detail: '可以暂缓更新等待汉化适配，或先以原生界面更新。',
+        buttons: ['暂缓更新', '以原生界面更新', '查看发布说明'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (response === 2) openRelease(evaluation.release.releaseUrl);
+      return response === 1;
+    },
+    async promptPowertoolsIncompatible(evaluation) {
+      const { response } = await show({
+        type: 'warning',
+        title: 'Agy Powertools 暂未适配',
+        message: `AGY Lab v${evaluation.release.labVersion} 内置的 Agy Powertools 暂未适配 Antigravity ${evaluation.targetAg}`,
+        detail: '可以暂缓更新等待适配，或先以原版原生界面更新。',
+        buttons: ['暂缓更新', '以原生界面更新', '查看发布说明'],
         defaultId: 0,
         cancelId: 0,
       });
@@ -203,13 +309,27 @@ function createNativeDialogs({ dialog, shell, getParentWindow }) {
         title: '更新未完成',
         message: '下载或构建新版本时出错，当前应用未受影响',
         detail: message,
-        buttons: ['查看日志', '关闭'],
-        defaultId: 1,
-        cancelId: 1,
+        buttons: logPath ? ['查看日志', '关闭'] : ['关闭'],
+        defaultId: logPath ? 1 : 0,
+        cancelId: logPath ? 1 : 0,
       });
       if (response === 0 && logPath) shell.showItemInFolder(logPath);
     },
     async showPreviousSwapFailure(previous) {
+      if (previous.recoveryPath) {
+        const { response } = await show({
+          type: 'warning',
+          title: '上次更新中断',
+          message: '请先恢复上次安装，再继续更新。',
+          detail: [previous.error, '退出 Lab 后运行以下恢复脚本。它会检查安装记录，恢复旧版或确认新版已安装。',
+            previous.recoveryPath].filter(Boolean).join('\n'),
+          buttons: ['显示恢复脚本', '关闭'],
+          defaultId: 0,
+          cancelId: 1,
+        });
+        if (response === 0) shell.showItemInFolder(previous.recoveryPath);
+        return;
+      }
       const title = previous.rolledBack ? '更新已回滚' : '上次更新未完成';
       const message = previous.rolledBack
         ? '替换新版本时失败，已自动恢复原版本。'

@@ -1,19 +1,35 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
-const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
-const { MAX_BODY } = require('./http-body.cjs');
-const { CLOUD_HOST } = require('./ssh-proxy.cjs');
+const { MAX_REQUEST_BODY, WSL_GENERATION_CONNECTION } = require('./http-body.cjs');
 
 const CHUNK = 32 * 1024;
+const GENERATION_PATH = '/v1internal:streamGenerateContent';
 const HOST_METHODS = new Set([
   '/exa.host_bridge_pb.HostBridgeService/GetUpdateStatus',
   '/exa.host_bridge_pb.HostBridgeService/ApplyUpdate',
 ]);
+const CLOUD_DIAGNOSTIC_ROUTES = new Set([
+  '/v1internal:loadCodeAssist',
+  '/v1internal:onboardUser',
+  '/v1internal:fetchUserInfo',
+  '/v1internal:fetchAvailableModels',
+  '/v1internal:listExperiments',
+  '/v1internal:streamGenerateContent',
+]);
+
+function failureLabel({ service, method, path }, error) {
+  const pathname = path.split('?', 1)[0];
+  const routes = service === 'host' ? HOST_METHODS : CLOUD_DIAGNOSTIC_ROUTES;
+  const route = routes.has(pathname) ? pathname : '<redacted>';
+  const code = typeof error.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(error.code)
+    ? error.code : 'UPSTREAM_ERROR';
+  return `${service} ${method} ${route} failed (${code})`;
+}
 
 function localOrigin(endpoint) {
   const url = new URL(endpoint);
@@ -34,9 +50,10 @@ function allowedRequest({ service, method, path: target, headers }, endpoints) {
   return service === 'cloud' ? /^\/v1internal[:/]/.test(pathname) : HOST_METHODS.has(pathname);
 }
 
-function requestExchange(endpoints, send) {
+function requestExchange(endpoints, send, maxRequestBody) {
   const requests = new Map();
-  const agent = new http.Agent({ keepAlive: true });
+  // Don't reuse idle loopback sockets that the Windows service may have just closed.
+  const agent = new http.Agent({ keepAlive: false });
 
   function discard(id) {
     const call = requests.get(id);
@@ -46,14 +63,16 @@ function requestExchange(endpoints, send) {
     call.request?.destroy();
   }
 
-  async function fail(id) {
-    if (!requests.has(id)) return;
+  async function fail(id, error) {
+    const call = requests.get(id);
+    if (!call) return;
+    if (error) console.error(`[agy-lab] WSL NAT ${failureLabel(call.frame, error)}`);
     discard(id);
     await send({ op: 'error', id });
   }
 
   async function reply(id, call, response) {
-    response.once('error', () => { void fail(id); });
+    response.on('error', error => { void fail(id, error); });
     try {
       await send({ op: 'headers', id, status: response.statusCode, headers: response.headers });
       for await (const bytes of response) {
@@ -67,9 +86,12 @@ function requestExchange(endpoints, send) {
           call.ack = undefined;
         }
       }
-      if (requests.delete(id)) await send({ op: 'end', id });
-    } catch {
-      await fail(id);
+      if (requests.delete(id)) {
+        await send({ op: 'end', id });
+        if (!call.request.writableEnded) call.request.destroy();
+      }
+    } catch (error) {
+      await fail(id, error);
     }
   }
 
@@ -77,35 +99,61 @@ function requestExchange(endpoints, send) {
     const { service, method, path, headers } = call.frame;
     const target = endpoints[service];
     const request = http.request({
-      hostname: target.hostname, port: target.port, agent, method, path, headers,
-    }, response => { void reply(id, call, response); });
+      hostname: target.hostname, port: target.port, agent, method, path,
+      headers: call.stream ? { ...headers, connection: WSL_GENERATION_CONNECTION } : headers,
+    }, response => {
+      call.responseStarted = true;
+      call.stopUpload = response.statusCode >= 300;
+      void reply(id, call, response);
+    });
     call.request = request;
-    request.once('error', () => { void fail(id); });
-    for (const chunk of call.body) request.write(chunk);
-    call.body = undefined;
-    request.end();
+    request.on('error', error => {
+      // A rejected upload can close the write side while the response is still draining.
+      if (!call.responseStarted) void fail(id, error);
+    });
+    if (call.body) {
+      for (const chunk of call.body) request.write(chunk);
+      call.body = undefined;
+      request.end();
+    }
   }
 
   async function receive(frame) {
     const { id, op } = frame;
     if (op === 'request') {
       if (!allowedRequest(frame, endpoints)) return send({ op: 'error', id });
-      requests.set(id, { frame, body: [], size: 0 });
+      const stream = frame.service === 'cloud' && frame.method === 'POST' && frame.path.split('?', 1)[0] === GENERATION_PATH;
+      const call = { frame, stream, body: stream ? undefined : [], size: 0 };
+      requests.set(id, call);
+      if (stream) {
+        try { dispatch(id, call); } catch (error) { await fail(id, error); }
+      }
       return;
     }
     const call = requests.get(id);
     if (!call) return;
     if (op === 'cancel') return discard(id);
     if (op === 'ack') return call.ack?.resolve();
+    if (call.stopUpload) return;
     if (op === 'body') {
       const chunk = Buffer.from(frame.data, 'base64');
+      if (call.stream) {
+        // The peer waits for this write before reading another upload chunk.
+        call.request.write(chunk, error => {
+          if (!error && !call.stopUpload && requests.has(id)) void send({ op: 'upload-ack', id });
+        });
+        return;
+      }
       call.size += chunk.length;
-      if (call.size > MAX_BODY) return fail(id);
+      if (call.size > maxRequestBody) return fail(id, { code: 'BODY_TOO_LARGE' });
       call.body.push(chunk);
     } else if (op === 'end') {
-      // Both native services use unary request bodies. Wait for a complete upload before
-      // dispatch so cancellation or a truncated body never starts a model generation.
-      try { dispatch(id, call); } catch { await fail(id); }
+      // Generation routing waits for a complete JSON request in the Cloud Code proxy.
+      // All other requests retain the shorter buffered path and its size limit.
+      try {
+        if (call.stream) call.request.end();
+        else dispatch(id, call);
+      } catch (error) { await fail(id, error); }
     }
   }
 
@@ -116,14 +164,16 @@ function requestExchange(endpoints, send) {
   return { receive, close };
 }
 
-async function startWslNat({ wslExe, distro, proxyEndpoint, hostBridgeUrl }) {
+async function startWslNat({ wslExe, distro, proxyEndpoint, hostBridgeUrl, maxRequestBody = MAX_REQUEST_BODY }) {
+  if (!Number.isSafeInteger(maxRequestBody) || maxRequestBody < 1 || maxRequestBody > MAX_REQUEST_BODY) {
+    throw new RangeError('WSL NAT 请求体上限超出支持范围。');
+  }
   const endpoints = { cloud: localOrigin(proxyEndpoint), host: hostBridgeUrl && localOrigin(hostBridgeUrl) };
   const source = fs.readFileSync(path.join(__dirname, 'wsl-http-peer.py'), 'utf8');
   const child = spawn(wslExe, ['-d', distro, '--exec', 'python3', '-I', '-u', '-c', source], {
     stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
   });
   const ready = Promise.withResolvers();
-  const token = randomBytes(32).toString('hex');
   let closed = false;
   let disconnected = false;
   let onDisconnect;
@@ -152,7 +202,7 @@ async function startWslNat({ wslExe, distro, proxyEndpoint, hostBridgeUrl }) {
       });
     });
   }
-  const exchange = requestExchange(endpoints, send);
+  const exchange = requestExchange(endpoints, send, maxRequestBody);
   const timer = setTimeout(() => close(new Error('WSL 连接助手启动超时。')), 15000);
   const peerStopped = () => close(new Error('WSL 连接助手未能运行，请确认发行版中已安装 Python 3.7 或更高版本。'));
   child.once('error', peerStopped);
@@ -177,12 +227,12 @@ async function startWslNat({ wslExe, distro, proxyEndpoint, hostBridgeUrl }) {
     peerStopped();
   }
   void readPeer().catch(peerStopped);
-  void send({ op: 'init', token, hostBridge: Boolean(endpoints.host) });
+  void send({ op: 'init', hostBridge: Boolean(endpoints.host), maxRequestBody });
   const port = await ready.promise;
+  const peerUrl = `http://127.0.0.1:${port}`;
   return {
-    cloudEndpoint: `http://${CLOUD_HOST}`,
-    hostBridgeUrl: endpoints.host ? `http://127.0.0.1:${port}` : undefined,
-    proxyEnv: `http://lab:${token}@127.0.0.1:${port}`,
+    cloudEndpoint: peerUrl,
+    hostBridgeUrl: endpoints.host ? peerUrl : undefined,
     close: () => close(),
     onDisconnect(stop) {
       if (disconnected) stop();

@@ -9,12 +9,15 @@ const path = require('node:path');
 const { createInterface } = require('node:readline');
 const { verifyRenewedGoogleProfile } = require('./google-backup.cjs');
 const { AICODE_SCOPE } = require('./google-oauth.cjs');
+const { applyProxyEnv } = require('./proxy-config.cjs');
 
 const FILE_STORAGE_READY = 'Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set';
 const LEGACY_FILE_STORAGE_READY = 'Using file-based token storage because SSH session detected';
-const FILE_ONLY_VERSIONS = new Set(['2.36.0', '2.37.0', '2.38.0']);
+const PINNED_FILE_VERSIONS = new Set(['2.36.0', '2.37.0', '2.38.0', '2.39.0', '2.40.0']);
+const H2C_FILE_VERSIONS = new Set(['2.41.1', '2.41.2']);
 const LEGACY_VERSIONS = new Set(['2.35.1', '2.35.2']);
 const HTTPS_READY = /listening on \w+ port at (\d+) for HTTPS\b/i;
+const HTTP_READY = /listening on \w+ port at (\d+) for HTTP\b/i;
 function accountError(message, properties) {
   return Object.assign(new Error(message), { renewalHint: message }, properties);
 }
@@ -30,9 +33,12 @@ function clearPreviousRenewal(userData) {
   }
 }
 
-function isolatedEnvironment(home, csrf, legacyFileMode) {
-  const allowed = /^(systemroot|windir|https_proxy|http_proxy|no_proxy|ssl_cert_file|ssl_cert_dir)$/i;
-  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name)));
+function inheritedEnvironment() {
+  const allowed = /^(systemroot|windir|https_proxy|http_proxy|all_proxy|no_proxy|ssl_cert_file|ssl_cert_dir)$/i;
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name)));
+}
+
+function isolatedEnvironment(home, csrf, legacyFileMode, inherited) {
   return {
     ...inherited,
     HOME: home,
@@ -50,7 +56,7 @@ function isolatedEnvironment(home, csrf, legacyFileMode) {
   };
 }
 
-function waitForIsolatedServer(child, signal, fileStorageMessage) {
+function waitForIsolatedServer(child, signal, fileStorageMessage, portPattern) {
   return new Promise((resolve, reject) => {
     let port;
     let fileStorage = false;
@@ -60,7 +66,7 @@ function waitForIsolatedServer(child, signal, fileStorageMessage) {
     child.once('exit', abort);
     const onLine = line => {
       if (line.includes(fileStorageMessage)) fileStorage = true;
-      const match = HTTPS_READY.exec(line);
+      const match = portPattern.exec(line);
       if (match) port = Number(match[1]);
       if (fileStorage && port) {
         signal.removeEventListener('abort', abort);
@@ -72,13 +78,19 @@ function waitForIsolatedServer(child, signal, fileStorageMessage) {
   });
 }
 
-async function nativeAccountRequest(method, port, csrf, signal) {
+function openAccountSession(port, useH2c) {
+  const host = '127.0.0.1';
+  // 2.41 uses HTTP/2 on loopback and no longer ships the HTTPS certificate module.
+  if (useH2c) return http2.connect(`http://${host}:${port}`);
   const { createPinnedConnection } = require('../actuator/nodeTransport');
   const { PINNED_LS_CERTS_PEM } = require('../actuator/pinnedLsCert');
-  const host = '127.0.0.1';
-  const session = http2.connect(`https://${host}:${port}`, {
+  return http2.connect(`https://${host}:${port}`, {
     createConnection: () => createPinnedConnection({ host, port, pinnedCertsPem: PINNED_LS_CERTS_PEM }),
   });
+}
+
+async function nativeAccountRequest(method, useH2c, port, csrf, signal) {
+  const session = openAccountSession(port, useH2c);
   try {
     const stream = session.request({
       ':method': 'POST', ':path': '/exa.language_server_pb.LanguageServerService/' + method, 'content-type': 'application/json',
@@ -149,12 +161,19 @@ function confirmedLogin(auth) {
 }
 
 const hasFreshAccess = profile => Boolean(profile?.token?.access_token) && Date.parse(profile.token.expiry) > Date.now();
+function profileEmail(profile) {
+  if (typeof profile?.id_token_email === 'string' && profile.id_token_email) return profile.id_token_email;
+  try {
+    const payload = JSON.parse(Buffer.from(profile.id_token.split('.')[1], 'base64url').toString('utf8'));
+    return typeof payload.email === 'string' && payload.email ? payload.email : undefined;
+  } catch { return undefined; }
+}
 
 function verifiedNativeSession(savedProfile, stagedProfile, email) {
   if (!stagedProfile?.token?.refresh_token || typeof email !== 'string' || !email.trim()) {
     throw accountError('Antigravity 已确认登录，但未能返回可核对的账号资料。请稍后重试。');
   }
-  if (email.trim().toLowerCase() !== savedProfile.id_token_email.toLowerCase()) {
+  if (email.trim().toLowerCase() !== profileEmail(savedProfile)?.toLowerCase()) {
     throw accountError('Antigravity 返回的 Google 邮箱与已保存的账号不一致，未切换。');
   }
   const { writer_id: _writerId, ...profile } = savedProfile;
@@ -171,11 +190,17 @@ function checkReportedScopes(auth) {
   }
 }
 
-function createNativeRenewal({ userData, executable, args, legacyFileMode = false,
-  requestStatus = nativeAccountRequest.bind(null, 'GetAuthStatus'),
-  requestUserStatus = nativeAccountRequest.bind(null, 'GetUserStatus'),
-  verifyProfile = verifyRenewedGoogleProfile, timeoutMs = 30000 }) {
+function createNativeRenewal({ userData, executable, args, legacyFileMode = false, useH2c = false,
+  requestStatus = nativeAccountRequest.bind(null, 'GetAuthStatus', useH2c),
+  requestUserStatus = nativeAccountRequest.bind(null, 'GetUserStatus', useH2c),
+  verifyProfile = verifyRenewedGoogleProfile, timeoutMs = 30000, resolveProxyEnv }) {
   return async (refreshToken, { savedProfile, onRotation }) => {
+    const env = inheritedEnvironment();
+    try {
+      applyProxyEnv(env, await resolveProxyEnv?.(env));
+    } catch (error) {
+      throw accountError(error.message, { cause: error });
+    }
     const parent = renewalDirectory(userData);
     let root;
     try {
@@ -190,19 +215,25 @@ function createNativeRenewal({ userData, executable, args, legacyFileMode = fals
     let userEmail;
     let userLookupFailed = false;
     let identityMatches = false;
+    const expectedEmail = profileEmail(savedProfile);
     try {
       const csrf = randomUUID();
-      const file = path.join(root, '.agy-lab', 'jetski-standalone-oauth-token');
+      const unified = savedProfile?.unified === true;
+      const file = path.join(root, '.agy-lab', `jetski-standalone-oauth-token${unified ? '-unified' : ''}`);
       const storageMessage = legacyFileMode ? LEGACY_FILE_STORAGE_READY : FILE_STORAGE_READY;
       const child = spawn(executable, [
         ...args, '--gemini_dir', path.join(root, 'gemini'), '--exit_on_stdin_close',
-      ], { cwd: root, env: isolatedEnvironment(root, csrf, legacyFileMode),
+      ], { cwd: root, env: isolatedEnvironment(root, csrf, legacyFileMode, env),
         windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       const closed = new Promise(resolve => child.once('close', resolve));
       child.stdin.on('error', () => { /* Process exit may close the liveness pipe first. */ });
       let staged = false;
       try {
-        const port = await waitForIsolatedServer(child, signal, storageMessage);
+        const port = await waitForIsolatedServer(child, signal, storageMessage, useH2c ? HTTP_READY : HTTPS_READY);
+        if (unified) {
+          await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+          await fs.writeFile(path.join(root, '.agy-lab', 'agy-lab-001-unified-session'), '', { mode: 0o600 });
+        }
         await stageCandidate(file, refreshToken, savedProfile);
         staged = true;
         status = await requestStatus(port, csrf, signal);
@@ -222,7 +253,7 @@ function createNativeRenewal({ userData, executable, args, legacyFileMode = fals
         await stopWorker(child, closed);
         if (staged) {
           renewed = await readCandidate(file);
-          identityMatches = renewed?.id_token_email?.toLowerCase() === savedProfile.id_token_email.toLowerCase();
+          identityMatches = Boolean(expectedEmail && profileEmail(renewed)?.toLowerCase() === expectedEmail.toLowerCase());
           const rotated = renewed?.token?.refresh_token;
           if (identityMatches && rotated && rotated !== refreshToken) await onRotation?.(rotated);
         }
@@ -246,7 +277,7 @@ function createNativeRenewal({ userData, executable, args, legacyFileMode = fals
       return verifiedNativeSession(savedProfile, renewed, userEmail);
     }
     try {
-      const { writer_id: _writerId, ...profile } = await verifyProfile(renewed, savedProfile.id_token_email, { signal });
+      const { writer_id: _writerId, ...profile } = await verifyProfile(renewed, expectedEmail, { signal });
       return profile;
     } catch (error) {
       if (signal.aborted) throw timedOut();
@@ -259,15 +290,17 @@ function refreshWithLanguageServer(refreshToken, options) {
   const { app } = require('electron');
   const ideVersion = app.getVersion();
   const legacyFileMode = LEGACY_VERSIONS.has(ideVersion);
+  const useH2c = H2C_FILE_VERSIONS.has(ideVersion);
   // Start only builds whose native desktop auth client honors the file-only switch.
-  if (!FILE_ONLY_VERSIONS.has(ideVersion) && !legacyFileMode) {
+  if (!PINNED_FILE_VERSIONS.has(ideVersion) && !useH2c && !legacyFileMode) {
     throw new Error('当前语言服务不支持隔离续期，请重新登录目标 Google 账号。');
   }
   const { LS_BINARY } = require('../languageServer.js');
-  const { baseLsArgs } = require('../lsDefaults.js');
-  const args = baseLsArgs({ ideVersion, httpsServerPort: 0, appDataDir: 'agy-lab' });
+  const { baseLsArgs, LS_CLOUD_CODE_ENDPOINT } = require('../lsDefaults.js');
+  const args = baseLsArgs({ ideVersion, httpsServerPort: 0, ...(useH2c && { httpServerPort: 0 }), appDataDir: 'agy-lab' });
   return createNativeRenewal({
-    userData: app.getPath('userData'), executable: LS_BINARY, args, legacyFileMode,
+    userData: app.getPath('userData'), executable: LS_BINARY, args, legacyFileMode, useH2c,
+    resolveProxyEnv: env => require('./proxy-desktop.cjs').languageServerProxyEnv({ env, cloudEndpoint: LS_CLOUD_CODE_ENDPOINT }),
   })(refreshToken, options);
 }
 

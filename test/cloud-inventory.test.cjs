@@ -2,8 +2,16 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { PassThrough } = require('node:stream');
+const { text } = require('node:stream/consumers');
 const zlib = require('node:zlib');
 const { Inventory } = require('../lab/cloud-inventory.cjs');
+const { variantsFor } = require('../lab/native-models.cjs');
+const { createNativeRoute } = require('../lab/native-route.cjs');
+const { SignatureStore } = require('../lab/native-signatures.cjs');
 
 const json = { 'content-type': 'application/json' };
 
@@ -27,7 +35,7 @@ test('keeps generation structure, enums and tool names but not text', () => {
   assert.deepEqual(request.tools.items.fields.functionDeclarations.items.fields.name.values.string, ['run_command']);
   const call = request.contents.items.fields.parts.items.fields.functionCall.fields;
   assert.deepEqual(call.name.values.string, ['read_file']);
-  assert.equal(call.args.fields.Path, 'string');
+  assert.equal(call.args, 'object');
   assert.deepEqual(request.toolConfig.fields.functionCallingConfig.fields.mode.values.string, ['AUTO']);
   assert.equal(row.requestShape.fields.model, 'string');
   assert.deepEqual(row.modelNamesInBody, { 'gemini-4-neon-medium': 1 });
@@ -116,12 +124,14 @@ test('outlines a history without its text or arguments', () => {
   assert.doesNotMatch(JSON.stringify(row), /secret/);
 });
 
-test('logs every external call and describes each prefix variant once', t => {
-  const fs = require('node:fs');
-  const os = require('node:os');
-  const path = require('node:path');
+function temporaryDirectory(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-inventory-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('logs every external call and describes each prefix variant once', t => {
+  const dir = temporaryDirectory(t);
   const calls = path.join(dir, 'external-calls.jsonl');
   fs.writeFileSync(calls, 'stale run\n');
   const inventory = new Inventory(path.join(dir, 'cloud-request-inventory.json'));
@@ -142,6 +152,63 @@ test('logs every external call and describes each prefix variant once', t => {
   clearTimeout(inventory.timer);
 });
 
+test('persists a subscription transport failure followed by a successful retry', async t => {
+  const dir = temporaryDirectory(t);
+  const inventoryFile = path.join(dir, 'cloud-request-inventory.json');
+  const connection = { id: '0f1e2d3c-4b5a-4968-8776-655443322110', model: 'gpt-5.4', authType: 'siwc' };
+  const [variant] = variantsFor(connection);
+  const failure = { stage: 'awaiting_headers', elapsedMs: 0, code: 'ECONNRESET', syscall: 'read', retry: 'read_reset' };
+  const route = createNativeRoute({
+    listConnections: () => [connection], getConnection: () => connection, signatures: new SignatureStore(),
+    async generate({ onPost, onTransportFailure, onUsage, onChunk }) {
+      onPost();
+      onTransportFailure({ ...failure, address: 'private-address', message: 'private-error-details' });
+      onPost();
+      onUsage({ promptTokenCount: 100, cachedContentTokenCount: 80 });
+      await onChunk({ candidates: [{ content: { role: 'model', parts: [{ text: 'private-reply' }] } }] });
+    },
+  });
+  const response = new PassThrough();
+  response.writeHead = status => {
+    response.statusCode = status;
+    response.headersSent = true;
+  };
+  const reply = text(response);
+  const model = variant.id;
+  const result = await route.handle({ model, request: {
+    contents: [{ role: 'user', parts: [{ text: 'private-prompt' }] }],
+  } }, response);
+  assert.match(await reply, /private-reply/);
+  const url = '/agy-lab-external/v1internal:streamGenerateContent';
+  const inventory = new Inventory(inventoryFile);
+  inventory.externalCall(url, { ...result, model });
+  inventory.record({ method: 'POST', url, model, status: response.statusCode });
+  inventory.close();
+
+  const summary = fs.readFileSync(inventoryFile, 'utf8');
+  const log = fs.readFileSync(path.join(dir, 'external-calls.jsonl'), 'utf8');
+  const [row] = JSON.parse(summary).requests;
+  const [call] = row.recentCalls;
+  assert.deepEqual(row.statuses, { 200: 1 });
+  assert.deepEqual([call.generations, call.postAttempts, call.usageReports, call.promptTokens], [1, 2, 1, 100]);
+  assert.equal(call.contentsCount, 1);
+  assert.equal(call.matchedPrefixCount, undefined);
+  assert.equal(call.stabilityResetReason, undefined);
+  assert.deepEqual(call.transportFailures, [{ attempt: 1, ...failure }]);
+  assert.ok(Number.isInteger(call.durationMs) && call.durationMs >= 0);
+  assert.deepEqual(JSON.parse(log.trim().split('\n').at(-1)), { path: row.path, ...call });
+  assert.doesNotMatch(summary + log, /private-/);
+
+  const diagInventory = new Inventory();
+  diagInventory.externalCall(url, {
+    model, shape: { system: 's1', tools: 't1', systemSections: [], toolList: [] },
+    contentsCount: 12, matchedPrefixCount: 9, stabilityResetReason: 'checkpoint_partial',
+  });
+  const [diagCall] = diagInventory.snapshot()[0].recentCalls;
+  assert.deepEqual([diagCall.contentsCount, diagCall.matchedPrefixCount, diagCall.stabilityResetReason],
+    [12, 9, 'checkpoint_partial']);
+});
+
 test('experiment responses keep Orchestrator and routing diagnostics without extra fields', () => {
   const inventory = new Inventory();
   const body = Buffer.from(JSON.stringify({ flags: [
@@ -160,4 +227,22 @@ test('experiment responses keep Orchestrator and routing diagnostics without ext
     { name: 'plan-execute-config', stringValue: '{"executionModel":"MODEL_PLACEHOLDER_M669"}' },
   ]);
   assert.doesNotMatch(JSON.stringify(entry), /private-value|private-account/);
+});
+
+test('keeps tool names but stops sampling before user-defined keys on either side', () => {
+  const inventory = new Inventory();
+  const url = '/v1internal:streamGenerateContent';
+  const map = { 'private@example.test': { '/private/path': 'private value' } };
+  const content = { role: 'model', parts: [{ functionCall: { name: 'update_files', args: map } }] };
+  inventory.sampleRequest('POST', url, { request: {
+    contents: [content],
+    tools: [{ functionDeclarations: [{ name: 'update_files', parametersJsonSchema: { properties: map } }] }],
+    generationConfig: { responseSchema: { properties: map } },
+  } });
+  inventory.sampleResponse('POST', url, Buffer.from(JSON.stringify({ response: { candidates: [{ content }] } })), json);
+  const [row] = inventory.snapshot();
+  for (const shape of [row.requestShape, row.responseShape]) {
+    assert.match(JSON.stringify(shape), /update_files/);
+    assert.doesNotMatch(JSON.stringify(shape), /private/);
+  }
 });

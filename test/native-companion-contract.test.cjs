@@ -41,3 +41,35 @@ test('Powertools can be replaced in its own directory without changing companion
  const pkgFile=path.join(copy,'package.json'),pkg=JSON.parse(fs.readFileSync(pkgFile));pkg.version='99.0.0-contract-test';fs.writeFileSync(pkgFile,JSON.stringify(pkg));
  const second=await openBridge({profileDir:profile});assert.equal(second.registry.list().length,1);await second.registry.close();assert.equal(fs.readFileSync(path.join(companionRoot,'native-provider.cjs'),'utf8'),pluginHash);
 });
+
+
+test('companion bridge emits hidden agy-ext--exec slots accepted by Powertools and routes them locally',{skip:!hasPt},async t=>{
+ const profile=temp(t),dataDir=path.join(profile,'models');let providerCalls=0;
+ const local=await server(t,async(req,res)=>{providerCalls++;assert.equal(req.url,'/v1/chat/completions');let body='';for await(const c of req)body+=c;assert.doesNotMatch(body,/google-secret|google-project/);res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{index:0,delta:{content:'exec local result'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');});
+ const {createConnectionsStore}=require(path.join(companionRoot,'lib/connections.cjs'));const store=createConnectionsStore({dataDir});
+ store.saveDiscoveredModels({baseUrl:local+'/v1',models:[{id:'coder',contextTokens:512000}]});
+ const upstream=await server(t,async(req,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({models:{planner:{model:'MODEL_PLACEHOLDER_M532',maxTokens:1048576,maxOutputTokens:65536}},agentModelSorts:[{groups:[{modelIds:['planner']}]}]}));});
+ enable(profile,dataDir);const bridge=await openBridge({profileDir:profile});t.after(()=>bridge.registry.close());
+ const proxy=await startCloudProxy({upstream,external:bridge.route});t.after(()=>proxy.close());
+ const cat=await(await fetch(proxy.url+'/v1internal:fetchAvailableModels',{method:'POST',body:'{}'})).json();
+ const regular=Object.keys(cat.models).find(id=>id.startsWith('agy-ext-')&&!id.startsWith('agy-ext--exec-'));
+ const execIds=Object.keys(cat.models).filter(id=>id.startsWith('agy-ext--exec-'));
+ assert.ok(regular);assert.ok(execIds.length>=2);
+ const groups=cat.agentModelSorts[0].groups;
+ assert.equal(groups[0].modelIds.includes(regular),true);
+ for(const execId of execIds)assert.equal(groups[0].modelIds.includes(execId),false);
+ assert.equal(groups.at(-1).modelIds.includes(execIds[0]),true);
+ // Verify Powertools registry.route.rewriteCatalogue validates the emitted catalogue cleanly.
+ const rewritten=bridge.registry.route.rewriteCatalogue({models:{planner:{model:'MODEL_PLACEHOLDER_M532',maxTokens:1048576,maxOutputTokens:65536}},agentModelSorts:[{groups:[{modelIds:['planner']}]}]});
+ assert.equal(rewritten.models[regular].model,cat.models[regular].model);
+ assert.ok(execIds.every(id=>rewritten.models[id]?.model));
+ // Verify hidden executor companion ID routes locally without leaking Google headers/project.
+ const execRes=await fetch(proxy.url+'/v1internal:streamGenerateContent',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer google-secret'},body:JSON.stringify({model:execIds[0],project:'google-project',request:{contents:[{role:'user',parts:[{text:'hi'}]}]}})});
+ assert.match(await execRes.text(),/exec local result/);
+ assert.equal(providerCalls,1);
+});
+
+test('cloud-desktop geminiEnvironment is safe under companion bridge mode before nativeRoute initialization',()=>{
+ const cloudDesktop=require('../lab/cloud-desktop.cjs');
+ assert.deepEqual(cloudDesktop.geminiEnvironment('http://127.0.0.1:1'),{});
+});

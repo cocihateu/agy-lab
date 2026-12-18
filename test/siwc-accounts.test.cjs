@@ -6,8 +6,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { createSiwcAccounts } = require('../lab/siwc-accounts.cjs');
 const { UNREADABLE_LOGIN } = require('../lab/siwc.cjs');
+const { withCliLock } = require('../lab/cli-lock.cjs');
 
-function fixture(t, legacy) {
+function fixture(t, legacy, lock) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-siwc-accounts-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const indexFile = path.join(directory, 'chatgpt-accounts.json');
@@ -41,7 +42,7 @@ function fixture(t, legacy) {
     instances.set(storageFile, instance);
     return instance;
   }
-  const accounts = createSiwcAccounts({ directory, encryption: {}, createAuth });
+  const accounts = createSiwcAccounts({ directory, encryption: {}, createAuth, lock });
   return { accounts, directory, indexFile, legacyFile, instances };
 }
 
@@ -146,6 +147,28 @@ test('preserves other changes made while an add is waiting for sign-in', async t
   assert.equal(await accounts.getAccessToken(), 'token-two');
 });
 
+test('cancelling a new login while waiting for the CLI index lock discards the temporary account', async t => {
+  const waiting = Promise.withResolvers();
+  const controller = new AbortController();
+  const lock = (...args) => {
+    waiting.resolve();
+    return withCliLock(...args);
+  };
+  const { accounts, indexFile, directory } = fixture(t, undefined, lock);
+  let pending;
+  await withCliLock(indexFile, async () => {
+    pending = accounts.add({ subject: 'new', signal: controller.signal });
+    // Attach the rejection handler before releasing the competing process's lock.
+    pending.catch(() => {});
+    await waiting.promise;
+    assert.equal(fs.existsSync(indexFile), false);
+    controller.abort();
+  });
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.deepEqual(accounts.list(), []);
+  assert.deepEqual(fs.readdirSync(directory), []);
+});
+
 test('an unreadable account is listed, skipped and removable without affecting the others', async t => {
   const { accounts, instances } = fixture(t);
   const [good] = await accounts.add({ subject: 'good' });
@@ -162,4 +185,20 @@ test('an unreadable account is listed, skipped and removable without affecting t
   assert.match(result.warning, /未能撤销远端授权/);
   assert.equal(fs.existsSync(damaged.storageFile), false);
   assert.deepEqual(result.accounts.map(row => row.id), [other.id]);
+});
+
+test('switching during a refresh keeps the account identity and token together', async t => {
+  const { accounts, instances } = fixture(t);
+  const [first] = await accounts.add({ subject: 'one' });
+  const [, second] = await accounts.add({ subject: 'two' });
+  const gate = Promise.withResolvers();
+  const refreshing = [...instances.values()][0];
+  refreshing.getAccessToken = () => gate.promise;
+  const pending = accounts.getActiveCredentials();
+  accounts.setActive(second.id);
+  gate.resolve('refreshed-one');
+  assert.deepEqual(await pending, { accountId: first.id, email: 'one@example.test', accessToken: 'refreshed-one' });
+  assert.deepEqual(await accounts.getActiveCredentials(), {
+    accountId: second.id, email: 'two@example.test', accessToken: 'token-two',
+  });
 });

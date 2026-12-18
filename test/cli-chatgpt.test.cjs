@@ -20,12 +20,12 @@ function temp(t) {
 
 async function childAccount(t, directory, url) {
   const script = `
-    const remote = global.fetch;
-    global.fetch = (url, init) => {
-      const target = new URL(url);
+    const { mock } = require('node:test');
+    const { redirectUpstream } = require(process.env.AGY_AUTH_HELPER);
+    redirectUpstream(mock, target => {
       if (target.origin !== 'https://auth.openai.com') throw new Error('Unexpected fixture endpoint');
-      return remote(new URL(target.pathname, process.env.AGY_AUTH_FIXTURE), init);
-    };
+      return new URL(target.pathname, process.env.AGY_AUTH_FIXTURE);
+    });
     const encryption = {
       masterKey() {},
       isAvailable: () => true,
@@ -52,6 +52,7 @@ async function childAccount(t, directory, url) {
     env: {
       PATH: process.env.PATH,
       AGY_AUTH_MODULE: path.resolve(__dirname, '../lab/cli-chatgpt.cjs'),
+      AGY_AUTH_HELPER: path.join(__dirname, 'helpers', 'upstream-http.cjs'),
       AGY_ACCOUNT_DIR: directory,
       AGY_AUTH_FIXTURE: url,
     },
@@ -131,6 +132,65 @@ test('separate CLIs serialize subscription renewal even when the first request i
   first.send('close');
   second.send('close');
   await exits;
+});
+
+test('separate CLIs can finish authorization together without losing either account', { timeout: 15000 }, async t => {
+  const directory = temp(t);
+  const indexFile = path.join(directory, 'chatgpt', 'chatgpt-accounts.json');
+  const script = `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const [directory, indexFile, subject, moduleFile, authFile] = process.argv.slice(1);
+    require(authFile).createSiwcAuth = ({ storageFile }) => {
+      const readSubject = () => fs.readFileSync(storageFile, 'utf8');
+      return {
+        async signIn() {
+          fs.mkdirSync(require('node:path').dirname(storageFile), { recursive: true });
+          fs.writeFileSync(storageFile, subject);
+          process.send('authorized');
+        },
+        getStatus: () => ({ status: 'connected', sharing: true, account: { email: readSubject() + '@example.test' } }),
+        getSubject: readSubject,
+      };
+    };
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === indexFile) {
+        const owners = fs.readdirSync(indexFile + '.lock');
+        assert.equal(owners.length, 1);
+        assert.ok(owners[0].startsWith(process.pid + '-'));
+      }
+      return rename(from, to);
+    };
+    const { createCliChatgpt } = require(moduleFile);
+    const chatgpt = createCliChatgpt(directory, { encryption: {} });
+    process.once('message', async () => {
+      try { await chatgpt.accounts.add(); process.send('saved'); }
+      catch (error) { process.send(error.message); }
+      finally { process.disconnect(); }
+    });
+  `;
+  const children = ['alice', 'bob'].map(subject => {
+    const child = spawn(process.execPath, ['-e', script, directory, indexFile, subject,
+      require.resolve('../lab/cli-chatgpt.cjs'), require.resolve('../lab/siwc.cjs')], {
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    return child;
+  });
+  let finished;
+  await withCliLock(indexFile, async () => {
+    const authorized = children.map(child => once(child, 'message'));
+    children.forEach(child => child.send('start'));
+    assert.deepEqual((await Promise.all(authorized)).map(([message]) => message), ['authorized', 'authorized']);
+    assert.equal(fs.existsSync(indexFile), false);
+    finished = Promise.all(children.map(child => once(child, 'message')));
+  });
+  assert.deepEqual((await finished).map(([message]) => message), ['saved', 'saved']);
+  const index = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+  assert.equal(index.ids.length, 2);
+  assert.equal(index.active, index.ids[0]);
+  assert.deepEqual(index.ids.map(id => fs.readFileSync(path.join(directory, 'chatgpt', `chatgpt-siwc-${id}.json`), 'utf8')).sort(), ['alice', 'bob']);
 });
 
 test('keychain initialization can be cancelled while waiting and is reused afterward', async t => {

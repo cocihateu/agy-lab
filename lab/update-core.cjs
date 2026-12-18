@@ -32,6 +32,7 @@ const CLI_ASSET = 'Antigravity-Lab-CLI-Installer.zip';
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
 const DEFAULT_TIMEOUT_MS = 20000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_PACKAGE_JSON_BYTES = 1024 * 1024;
 const USER_AGENT = 'agy-lab-updater';
 
 function parseVersion(value) {
@@ -78,6 +79,27 @@ function compareVersions(left, right) {
   return comparePrerelease(a.prerelease, b.prerelease);
 }
 
+function sameLabVersion(left, right) {
+  return Boolean(parseVersion(left) && parseVersion(right) &&
+    left.trim().replace(/^v/i, '') === right.trim().replace(/^v/i, ''));
+}
+
+function verifyExtractedLabVersion(directory, expected) {
+  let actual;
+  try {
+    const file = path.join(directory, 'package.json');
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > MAX_PACKAGE_JSON_BYTES) throw new Error('Invalid package.json');
+    actual = JSON.parse(fs.readFileSync(file, 'utf8'))?.version;
+    if (!parseVersion(actual)) throw new Error('Invalid package.json version');
+  } catch (cause) {
+    throw new Error('更新包缺少有效的版本信息（package.json）。', { cause });
+  }
+  if (!sameLabVersion(actual, expected)) {
+    throw new Error(`更新包的实际 AGY Lab 版本为 ${actual}，与已确认的 ${expected} 不一致。`);
+  }
+}
+
 function normalizeSha256(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim().toLowerCase().replace(/^sha256:/, '');
@@ -117,6 +139,7 @@ function isAllowedReleasePage(rawUrl) {
 }
 
 function combineSignal(signal, timeoutMs) {
+  if (timeoutMs == null) return signal;
   const timeout = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
@@ -128,6 +151,57 @@ async function cancelBody(response) {
     if (typeof body.cancel === 'function') await body.cancel();
     else if (typeof body.destroy === 'function') body.destroy();
   } catch { /* ignore */ }
+}
+
+function tagFromManifestRedirectUrl(rawUrl, { allowLoopback = false } = {}) {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isGithub = parsed.protocol === 'https:' && host === 'github.com';
+    const isLoopback = allowLoopback && parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost');
+    if (!isGithub && !isLoopback) return null;
+    const expectedPrefix = `/${REPO_SLUG}/releases/download/`.toLowerCase();
+    if (!parsed.pathname.toLowerCase().startsWith(expectedPrefix)) return null;
+    const parts = parsed.pathname.slice(expectedPrefix.length).split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const tag = decodeURIComponent(parts[0]).trim();
+    return parseVersion(tag) ? tag : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRedirectTag(tagName) {
+  const labVersion = tagName.replace(/^v/i, '');
+  return {
+    source: 'github-redirect',
+    labVersion,
+    tagName,
+    releaseUrl: `https://github.com/${REPO_SLUG}/releases/tag/${encodeURIComponent(tagName)}`,
+    notes: '',
+    minUpdaterVersion: null,
+    electronVersion: null,
+    supportedAntigravity: null,
+    zhCompatible: null,
+    powertoolsCompatible: null,
+    sshServerVersion: null,
+    sshServerArm64Version: null,
+    cliSupportedVersion: null,
+    cliSupportedVersions: null,
+    cliRecommendedVersion: null,
+    oauthConfigUpdatedAt: null,
+    assets: Object.create(null),
+  };
+}
+
+function formatGithubHttpError(prefix, response) {
+  const rateLimited = response.status === 429 || (
+    response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0'
+  );
+  if (rateLimited) {
+    return new Error(`${prefix}（GitHub API 频率受限，HTTP ${response.status}；如使用共享代理节点，请稍后重试或切换节点）。`);
+  }
+  return new Error(`${prefix}（HTTP ${response.status}）。`);
 }
 
 async function fetchWithAllowlist(url, {
@@ -203,8 +277,15 @@ function normalizeManifest(raw, origin = 'https://github.com') {
     supportedAntigravity: raw.supportedAntigravity && typeof raw.supportedAntigravity === 'object'
       ? raw.supportedAntigravity : null,
     zhCompatible: Array.isArray(raw.zhCompatible) ? raw.zhCompatible.filter(v => typeof v === 'string') : null,
+    powertoolsCompatible: Array.isArray(raw.powertoolsCompatible)
+      ? raw.powertoolsCompatible.filter(v => typeof v === 'string') : null,
     sshServerVersion: typeof raw.sshServerVersion === 'string' ? raw.sshServerVersion.trim() : null,
+    sshServerArm64Version: typeof raw.sshServerArm64Version === 'string' ? raw.sshServerArm64Version.trim() : null,
     cliSupportedVersion: typeof raw.cliSupportedVersion === 'string' ? raw.cliSupportedVersion.trim() : null,
+    cliSupportedVersions: Array.isArray(raw.cliSupportedVersions)
+      ? raw.cliSupportedVersions.filter(v => typeof v === 'string').map(v => v.trim()).filter(Boolean)
+      : null,
+    cliRecommendedVersion: parseVersion(raw.cliRecommendedVersion) ? raw.cliRecommendedVersion.trim() : null,
     oauthConfigUpdatedAt: typeof raw.oauthConfigUpdatedAt === 'string' ? raw.oauthConfigUpdatedAt : null,
     assets: normalizeAssets(raw.assets, tagName, origin),
   };
@@ -228,8 +309,12 @@ function normalizeGithubRelease(raw) {
     electronVersion: null,
     supportedAntigravity: null,
     zhCompatible: null,
+    powertoolsCompatible: null,
     sshServerVersion: null,
+    sshServerArm64Version: null,
     cliSupportedVersion: null,
+    cliSupportedVersions: null,
+    cliRecommendedVersion: null,
     oauthConfigUpdatedAt: null,
     assets: normalizeAssets(raw.assets, tagName, 'https://github.com'),
   };
@@ -249,7 +334,7 @@ async function fetchLatestPrerelease({
   });
   if (!response.ok) {
     await cancelBody(response);
-    throw new Error(`检查预发布版本失败（HTTP ${response.status}）。`);
+    throw formatGithubHttpError('检查预发布版本失败', response);
   }
   const list = await response.json();
   if (!Array.isArray(list)) throw new Error('GitHub Releases 列表响应无效。');
@@ -291,6 +376,7 @@ async function fetchLatestRelease({
     return fetchLatestPrerelease({ fetchImpl, releasesListUrl, signal, allowLoopback });
   }
   let manifestError;
+  let redirectedTag = null;
   if (manifestUrl) {
     try {
       const { response, url } = await fetchWithAllowlist(manifestUrl, {
@@ -301,7 +387,11 @@ async function fetchLatestRelease({
         return normalizeManifest(parsed, new URL(url).origin);
       }
       await cancelBody(response);
-      if (response.status !== 404) {
+      if (response.status === 404) {
+        // GitHub's /releases/latest/download/update-manifest.json redirects to /releases/download/<tag>/...
+        // even on older releases without a manifest, giving us the latest tag without api.github.com.
+        redirectedTag = tagFromManifestRedirectUrl(url, { allowLoopback });
+      } else {
         manifestError = new Error(`读取更新清单失败（HTTP ${response.status}）。`);
       }
     } catch (error) {
@@ -309,21 +399,32 @@ async function fetchLatestRelease({
       manifestError = error;
     }
   }
-  if (!apiUrl) throw manifestError ?? new Error('无法获取最新版本信息。');
-  const { response } = await fetchWithAllowlist(apiUrl, {
-    fetchImpl,
-    headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
-    signal,
-    allowLoopback,
-  });
-  if (!response.ok) {
-    await cancelBody(response);
-    if (!manifestError && response.status === 404) {
+  if (!apiUrl) {
+    if (redirectedTag) return normalizeRedirectTag(redirectedTag);
+    throw manifestError ?? new Error('无法获取最新版本信息。');
+  }
+  let apiResponse;
+  try {
+    ({ response: apiResponse } = await fetchWithAllowlist(apiUrl, {
+      fetchImpl,
+      headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
+      signal,
+      allowLoopback,
+    }));
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (redirectedTag) return normalizeRedirectTag(redirectedTag);
+    throw manifestError ?? error;
+  }
+  if (!apiResponse.ok) {
+    await cancelBody(apiResponse);
+    if (redirectedTag) return normalizeRedirectTag(redirectedTag);
+    if (!manifestError && apiResponse.status === 404) {
       throw new Error('当前 fork 仓库尚未发布 AGY Lab 版本（HTTP 404）。');
     }
-    throw manifestError ?? new Error(`检查更新失败（HTTP ${response.status}）。`);
+    throw manifestError ?? formatGithubHttpError('检查更新失败', apiResponse);
   }
-  return normalizeGithubRelease(await response.json());
+  return normalizeGithubRelease(await apiResponse.json());
 }
 
 async function downloadVerifiedFile(url, destination, {
@@ -339,7 +440,7 @@ async function downloadVerifiedFile(url, destination, {
   if (!expected) throw new Error('更新包缺少有效的 SHA-256 校验值，已拒绝下载。');
   const transferSignal = combineSignal(signal, timeoutMs);
   const { response } = await fetchWithAllowlist(url, {
-    fetchImpl, signal: transferSignal, timeoutMs, allowedHosts, allowLoopback,
+    fetchImpl, signal: transferSignal, timeoutMs: null, allowedHosts, allowLoopback,
   });
   if (!response.ok || !response.body) {
     await cancelBody(response);
@@ -371,6 +472,9 @@ async function downloadVerifiedFile(url, destination, {
   } catch (error) {
     try { fs.unlinkSync(temporary); } catch { /* ignore */ }
     await cancelBody(response);
+    if (response.body?.streamError && error?.code === 'ERR_STREAM_PREMATURE_CLOSE') {
+      throw response.body.streamError;
+    }
     // pipeline() aborts with its own AbortError, hiding a timeout behind it; surface the cause.
     if ((error?.code === 'ABORT_ERR' || error?.name === 'AbortError') &&
         transferSignal.aborted && transferSignal.reason instanceof Error) {
@@ -380,11 +484,13 @@ async function downloadVerifiedFile(url, destination, {
   }
 }
 
-function selectDesktopAsset(buildInfo, release, { hasCachedLinuxServer = false, hasLocalGoogleOAuth = false } = {}) {
+function selectDesktopAsset(buildInfo, release, {
+  hasCachedLinuxServer = false, hasLocalGoogleOAuth = false, needsCompanionLinuxServer = false,
+} = {}) {
   const needsGoogleImport = Boolean(buildInfo.googleImport && !hasLocalGoogleOAuth);
   const needsWslHelpers = Boolean(buildInfo.wsl && buildInfo.platform === 'win32');
   const needsBundledLinuxServer = Boolean(
-    buildInfo.ssh && buildInfo.platform !== 'linux' && !hasCachedLinuxServer,
+    buildInfo.ssh && (buildInfo.platform !== 'linux' || needsCompanionLinuxServer) && !hasCachedLinuxServer,
   );
   let assetName = DESKTOP_ASSETS.lite;
   if (needsGoogleImport) assetName = DESKTOP_ASSETS.googleImport;
@@ -396,20 +502,78 @@ function selectDesktopAsset(buildInfo, release, { hasCachedLinuxServer = false, 
   return asset ?? null;
 }
 
+function highestVersion(versions) {
+  if (!Array.isArray(versions)) return null;
+  let best = null;
+  for (const candidate of versions) {
+    if (typeof candidate !== 'string' || !parseVersion(candidate)) continue;
+    if (!best || compareVersions(candidate, best) > 0) best = candidate;
+  }
+  return best;
+}
+
+function releaseHasLinuxServer(release, arch, version) {
+  if (!release || !version) return false;
+  if (arch === 'x64') return release.sshServerVersion === version;
+  if (arch === 'arm64') return release.sshServerArm64Version === version;
+  return false;
+}
+
 function evaluateDesktopUpdate({
   buildInfo,
   release,
   localSource = null,
   hasCachedLinuxServer = false,
+  cachedLinuxServerArches = null,
   hasLocalGoogleOAuth = false,
+  needsCompanionLinuxServer = false,
+  wslArch = buildInfo.platform === 'win32' && buildInfo.wsl ? (buildInfo.arch === 'arm64' ? 'arm64' : 'x64') : null,
 }) {
   const currentLab = buildInfo?.labVersion || '0.0.0';
   const currentAg = buildInfo?.antigravityVersion || null;
-  const labNewer = compareVersions(release.labVersion, currentLab) > 0;
+  const labCmp = compareVersions(release.labVersion, currentLab);
+  const labNewer = labCmp > 0;
+  const labOlder = labCmp < 0;
   const sourceVersion = localSource?.version || null;
+  const sourceArch = localSource?.arch || null;
+  const sourceArchMismatch = Boolean(sourceArch && buildInfo?.arch && sourceArch !== buildInfo.arch);
   const sourceNewer = Boolean(sourceVersion && currentAg && compareVersions(sourceVersion, currentAg) > 0);
-  if (!labNewer && !sourceNewer) {
-    return { status: 'up-to-date', currentLab, currentAg, release };
+  const sourceDowngrade = Boolean(sourceVersion && currentAg && compareVersions(sourceVersion, currentAg) < 0);
+  const platformKey = `${buildInfo.platform}-${buildInfo.arch}`;
+  const supported = release.supportedAntigravity?.[platformKey];
+  const latestSupportedAg = highestVersion(supported);
+  const officialUpdateAvailable = Boolean(
+    !labOlder && sourceVersion && latestSupportedAg && compareVersions(latestSupportedAg, sourceVersion) > 0 &&
+    (!currentAg || compareVersions(latestSupportedAg, currentAg) >= 0),
+  );
+  const latestAgZhIncompatible = Boolean(
+    officialUpdateAvailable && buildInfo.zh && Array.isArray(release.zhCompatible) &&
+    !release.zhCompatible.includes(latestSupportedAg),
+  );
+  const latestAgPowertoolsIncompatible = Boolean(
+    officialUpdateAvailable && buildInfo.powertools && Array.isArray(release.powertoolsCompatible) &&
+    !release.powertoolsCompatible.includes(latestSupportedAg),
+  );
+  if (labOlder || (!labNewer && !sourceNewer)) {
+    const minOk = !release.minUpdaterVersion || compareVersions(release.minUpdaterVersion, currentLab) <= 0;
+    const upgradeAsset = officialUpdateAvailable && localSource?.path && minOk
+      ? selectDesktopAsset(buildInfo, release, { hasCachedLinuxServer: false, hasLocalGoogleOAuth, needsCompanionLinuxServer })
+      : null;
+    return {
+      status: 'up-to-date',
+      currentLab,
+      currentAg,
+      targetLab: release.labVersion,
+      targetAg: latestSupportedAg || currentAg,
+      localAntigravityVersion: sourceVersion,
+      latestSupportedAg,
+      officialUpdateAvailable: Boolean(!sourceArchMismatch && officialUpdateAvailable && upgradeAsset?.sha256),
+      sourceSupported: !Array.isArray(supported) || !sourceVersion || supported.includes(sourceVersion),
+      canUpdateLabOnly: false,
+      latestAgZhIncompatible,
+      latestAgPowertoolsIncompatible,
+      release,
+    };
   }
   if (release.minUpdaterVersion && compareVersions(release.minUpdaterVersion, currentLab) > 0) {
     return { status: 'manual-required', currentLab, currentAg, release };
@@ -417,40 +581,81 @@ function evaluateDesktopUpdate({
   if (!localSource || !localSource.path) {
     return { status: 'source-missing', currentLab, currentAg, release };
   }
-  const platformKey = `${buildInfo.platform}-${buildInfo.arch}`;
-  const supported = release.supportedAntigravity?.[platformKey];
-  if (Array.isArray(supported) && sourceVersion && !supported.includes(sourceVersion)) {
+  if (sourceArchMismatch) {
     return {
-      status: 'source-unsupported',
+      status: 'source-arch-mismatch',
+      currentLab,
+      currentAg,
+      currentArch: buildInfo.arch,
+      sourceArch,
+      localSourcePath: localSource.path,
+      release,
+    };
+  }
+  const sourceSupported = !sourceDowngrade && (!Array.isArray(supported) || !sourceVersion || supported.includes(sourceVersion));
+  if (!sourceSupported && !officialUpdateAvailable) {
+    return {
+      status: sourceDowngrade ? 'source-downgrade' : 'source-unsupported',
       currentLab,
       currentAg,
       localAntigravityVersion: sourceVersion,
       supportedVersions: supported,
+      latestSupportedAg,
       release,
     };
   }
-  const asset = selectDesktopAsset(buildInfo, release, { hasCachedLinuxServer, hasLocalGoogleOAuth });
+  const asset = selectDesktopAsset(buildInfo, release, {
+    hasCachedLinuxServer: sourceSupported ? hasCachedLinuxServer : false,
+    hasLocalGoogleOAuth,
+    needsCompanionLinuxServer,
+  });
   if (!asset || !asset.sha256) {
     return { status: 'asset-missing', currentLab, currentAg, release };
   }
   const zhIncompatible = Boolean(
-    buildInfo.zh && Array.isArray(release.zhCompatible) && sourceVersion &&
+    sourceSupported && buildInfo.zh && Array.isArray(release.zhCompatible) && sourceVersion &&
     !release.zhCompatible.includes(sourceVersion),
   );
-  const sshServerMismatch = Boolean(
-    buildInfo.ssh && buildInfo.platform !== 'linux' && !hasCachedLinuxServer &&
-    release.sshServerVersion && sourceVersion && release.sshServerVersion !== sourceVersion,
+  const powertoolsIncompatible = Boolean(
+    sourceSupported && buildInfo.powertools && Array.isArray(release.powertoolsCompatible) && sourceVersion &&
+    !release.powertoolsCompatible.includes(sourceVersion),
   );
+  const cachedArches = Array.isArray(cachedLinuxServerArches) ? new Set(cachedLinuxServerArches) : null;
+  const serverAvailable = arch => (
+    (cachedArches ? cachedArches.has(arch) : hasCachedLinuxServer) ||
+    releaseHasLinuxServer(release, arch, sourceVersion)
+  );
+  const hasManifestServers = Boolean(release.sshServerVersion || release.sshServerArm64Version);
+  let canBuildServer = true;
+  if (hasManifestServers && sourceVersion) {
+    if (wslArch) canBuildServer = serverAvailable(wslArch);
+    else if (buildInfo.ssh) canBuildServer = serverAvailable('x64') || serverAvailable('arm64');
+  }
+  const sshServerMismatch = Boolean(
+    sourceSupported && (buildInfo.ssh || (buildInfo.platform === 'win32' && buildInfo.wsl)) &&
+    buildInfo.platform !== 'linux' && hasManifestServers && sourceVersion && !canBuildServer,
+  );
+  const canUpdateLabOnly = Boolean(sourceSupported && !sshServerMismatch);
   return {
     status: 'update-available',
     reason: labNewer ? (sourceNewer ? 'both' : 'lab') : 'antigravity',
     currentLab,
     currentAg,
     targetLab: release.labVersion,
-    targetAg: sourceVersion || currentAg,
+    targetAg: sourceSupported ? (sourceVersion || currentAg) : latestSupportedAg,
+    localAntigravityVersion: sourceVersion,
+    latestSupportedAg,
+    officialUpdateAvailable,
+    sourceSupported,
+    sourceDowngrade,
+    canUpdateLabOnly,
     asset,
     zhIncompatible,
+    powertoolsIncompatible,
+    latestAgZhIncompatible,
+    latestAgPowertoolsIncompatible,
     sshServerMismatch,
+    wslArch,
     release,
   };
 }
@@ -458,21 +663,32 @@ function evaluateDesktopUpdate({
 function evaluateCliUpdate({ installInfo, release, localAgyVersion = null }) {
   const currentLab = installInfo?.labVersion || '0.0.0';
   const currentAgy = installInfo?.version || null;
-  const labNewer = compareVersions(release.labVersion, currentLab) > 0;
-  const agyNewer = Boolean(localAgyVersion && currentAgy && compareVersions(localAgyVersion, currentAgy) > 0);
-  if (!labNewer && !agyNewer) {
+  const labCmp = compareVersions(release.labVersion, currentLab);
+  const labNewer = labCmp > 0;
+  const agyCmp = compareVersions(localAgyVersion, currentAgy);
+  const agyNewer = agyCmp > 0;
+  if (labCmp < 0 || (!labNewer && !agyNewer)) {
     return { status: 'up-to-date', currentLab, currentAgy, release };
   }
   if (release.minUpdaterVersion && compareVersions(release.minUpdaterVersion, currentLab) > 0) {
     return { status: 'manual-required', currentLab, currentAgy, release };
   }
-  if (release.cliSupportedVersion && localAgyVersion && localAgyVersion !== release.cliSupportedVersion) {
+  if (agyCmp < 0) {
+    return { status: 'source-downgrade', currentLab, currentAgy, localAgyVersion, release };
+  }
+  const supportedList = Array.isArray(release.cliSupportedVersions) && release.cliSupportedVersions.length
+    ? release.cliSupportedVersions
+    : (release.cliSupportedVersion ? [release.cliSupportedVersion] : null);
+  const recommendedVersion = (supportedList?.includes(release.cliRecommendedVersion) && release.cliRecommendedVersion)
+    || release.cliSupportedVersion || supportedList?.at(-1);
+  if (supportedList && localAgyVersion && !supportedList.includes(localAgyVersion)) {
     return {
       status: 'source-unsupported',
       currentLab,
       currentAgy,
       localAgyVersion,
-      supportedVersion: release.cliSupportedVersion,
+      supportedVersion: recommendedVersion,
+      supportedVersions: supportedList,
       release,
     };
   }
@@ -486,7 +702,7 @@ function evaluateCliUpdate({ installInfo, release, localAgyVersion = null }) {
     currentLab,
     currentAgy,
     targetLab: release.labVersion,
-    targetAgy: localAgyVersion || release.cliSupportedVersion || currentAgy,
+    targetAgy: localAgyVersion || currentAgy || recommendedVersion,
     asset,
     release,
   };
@@ -518,6 +734,7 @@ with zipfile.ZipFile(archive) as zf:
 
 async function extractZipSafely(pythonCmd, zipPath, destDir, timeout = 180000) {
   await execFileAsync(pythonCmd.command, [...pythonCmd.args, '-c', EXTRACT_ZIP_SCRIPT, zipPath, destDir], {
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     timeout,
     windowsHide: true,
   });
@@ -552,10 +769,14 @@ module.exports = {
   fetchLatestRelease,
   fetchWithAllowlist,
   formatBytes,
+  highestVersion,
   isAllowedReleasePage,
   normalizeGithubRelease,
   normalizeManifest,
   normalizeSha256,
   parseVersion,
+  releaseHasLinuxServer,
+  sameLabVersion,
   selectDesktopAsset,
+  verifyExtractedLabVersion,
 };

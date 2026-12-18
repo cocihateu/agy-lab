@@ -5,9 +5,11 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
 const { once } = require('node:events');
+const { directForTest, redirectUpstream } = require('./helpers/upstream-http.cjs');
 const { messagesFor, toolsFor } = require('../lab/provider-wire.cjs');
+const { SUPPORTED_MIME_TYPES } = require('../lab/native-models.cjs');
 
-test('converts Gemini integer keywords encoded as strings', () => {
+test('converts Gemini integer keywords encoded as strings and canonicalizes schema key order', () => {
   const [tool] = toolsFor({ tools: [{ functionDeclarations: [{
     name: 'update_steps',
     parameters: { type: 'OBJECT', properties: {
@@ -15,11 +17,19 @@ test('converts Gemini integer keywords encoded as strings', () => {
       maxItems: { type: 'INTEGER', description: '12' },
     } },
   }] }] });
+  const [reordered] = toolsFor({ tools: [{ functionDeclarations: [{
+    name: 'update_steps',
+    parameters: { properties: {
+      maxItems: { description: '12', type: 'INTEGER' },
+      steps: { items: { minLength: '1', type: 'STRING' }, maxItems: '12', type: 'ARRAY' },
+    }, type: 'OBJECT' },
+  }] }] });
   const { properties } = tool.function.parameters;
   assert.equal(properties.steps.maxItems, 12);
   assert.equal(properties.steps.items.minLength, 1);
   assert.equal(properties.steps.items.type, 'string');
   assert.deepEqual(properties.maxItems, { type: 'integer', description: '12' });
+  assert.equal(JSON.stringify(tool), JSON.stringify(reordered));
 });
 
 for (const schemaField of ['parametersJsonSchema', 'parameters']) {
@@ -188,6 +198,107 @@ test('preserves images supplied directly in a user message', () => {
   ] }]);
 });
 
+function inlineAttachment(mimeType, content, displayName) {
+  const data = Buffer.from(content, 'utf8').toString('base64');
+  return { inlineData: { mimeType, data, ...(displayName && { displayName }) } };
+}
+
+function attachmentPayloads(request) {
+  const chat = require('../lab/provider.cjs').requestFor({ model: 'fixture' }, request);
+  const responses = require('../lab/responses.cjs');
+  return [chat.messages, responses.requestFor({ model: 'fixture', wireApi: 'responses' }, request).input,
+    responses.requestFor({ model: 'fixture', authType: 'siwc' }, request).input];
+}
+
+test('decodes declared charsets and Unicode BOMs and rejects invalid text', () => {
+  const parts = [
+    { inlineData: { mimeType: 'text/plain; charset="ISO-8859-1"', data: Buffer.from('café', 'latin1').toString('base64') } },
+    { inlineData: { mimeType: 'text/csv', data: Buffer.from('\ufeff姓名,城市', 'utf16le').toString('base64') } },
+    { inlineData: { mimeType: 'text/plain; charset=utf-16', data: Buffer.from([0xfe, 0xff, 0x00, 0xe9]).toString('base64') } },
+  ];
+  const expected = [{ role: 'user', content: '[text/plain]\ncafé\n[text/csv]\n姓名,城市\n[text/plain]\né' }];
+  for (const wire of attachmentPayloads({ contents: [{ role: 'user', parts }] })) assert.deepEqual(wire, expected);
+
+  for (const [mimeType, bytes, error] of [
+    ['text/plain', [0xff], /invalid encoded bytes/],
+    ['text/plain; charset=unsupported-encoding', [0x61], /Unsupported text attachment encoding/],
+  ]) {
+    const part = { inlineData: { mimeType, data: Buffer.from(bytes).toString('base64') } };
+    assert.throws(() => messagesFor({ contents: [{ role: 'user', parts: [part] }] }), error);
+  }
+});
+
+test('encodes each advertised MIME as an image or UTF-8 text in all external protocols', () => {
+  const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+  const content = '附件内容 — café';
+  const mimeTypes = [...Object.keys(SUPPORTED_MIME_TYPES), 'IMAGE/JPG; charset=binary'];
+  for (const key of mimeTypes) {
+    const mime = key === 'text/*' ? 'text/yaml' : key;
+    const normalized = key === 'IMAGE/JPG; charset=binary' ? 'image/jpeg' : mime;
+    const part = inlineAttachment(mime, content);
+    const request = { contents: [{ role: 'user', parts: [part] }] };
+    const [chat, responses, subscription] = attachmentPayloads(request);
+    const url = `data:${normalized};base64,${part.inlineData.data}`;
+    const text = `[${normalized}]\n${content}`;
+    assert.deepEqual(chat, [{ role: 'user', content: imageTypes.has(normalized)
+      ? [{ type: 'image_url', image_url: { url } }] : text }], mime);
+    assert.deepEqual(responses, [{ role: 'user', content: imageTypes.has(normalized)
+      ? [{ type: 'input_image', image_url: url, detail: 'auto' }] : text }], mime);
+    assert.deepEqual(subscription, responses, mime);
+  }
+});
+
+test('separates text attachments from adjacent text and from one another', () => {
+  const parts = [
+    { text: 'Read this:\n' }, inlineAttachment('Text/Plain; charset=utf-8', '你好', '笔记.txt'),
+    inlineAttachment('application/json', '{"数":3}'), { text: 'Now compare.' },
+  ];
+  const request = { contents: [{ role: 'user', parts }] };
+  const expected = [{ role: 'user', content: 'Read this:\n[笔记.txt (text/plain)]\n你好\n[application/json]\n{"数":3}\nNow compare.' }];
+  for (const wire of attachmentPayloads(request)) assert.deepEqual(wire, expected);
+});
+
+test('decodes SVG and text from tool results without leaking internal fields in mixed payloads', () => {
+  const svg = '<svg><title>地图</title></svg>';
+  const image = inlineAttachment('image/webp', 'fixture');
+  const request = { contents: [
+    { role: 'model', parts: [{ functionCall: { id: 'files', name: 'read_file' } }] },
+    { role: 'model', parts: [{ functionResponse: {
+      id: 'files', response: 'ready', parts: [
+        inlineAttachment('image/svg+xml', svg, 'map.svg'), image, inlineAttachment('text/plain', '说明'),
+      ],
+    } }] },
+  ] };
+  const [chat, responses, subscription] = attachmentPayloads(request);
+  const url = 'data:image/webp;base64,Zml4dHVyZQ==';
+  assert.deepEqual(chat.slice(-2), [
+    { role: 'tool', tool_call_id: 'files', content: 'ready' },
+    { role: 'user', content: [
+      { type: 'text', text: `[map.svg (image/svg+xml)]\n${svg}` },
+      { type: 'image_url', image_url: { url } },
+      { type: 'text', text: '[text/plain]\n说明' },
+    ] },
+  ]);
+  assert.deepEqual(responses.slice(-2), [
+    { type: 'function_call_output', call_id: 'files', output: 'ready' },
+    { role: 'user', content: [
+      { type: 'input_text', text: `[map.svg (image/svg+xml)]\n${svg}` },
+      { type: 'input_image', image_url: url, detail: 'auto' },
+      { type: 'input_text', text: '[text/plain]\n说明' },
+    ] },
+  ]);
+  assert.deepEqual(subscription, responses);
+});
+
+test('rejects unhandled inline media and inline text attachments in system instructions', () => {
+  for (const mime of ['image/heic', 'audio/wav', 'video/mp4', 'application/pdf']) {
+    const request = { contents: [{ role: 'user', parts: [inlineAttachment(mime, 'fixture')] }] };
+    assert.throws(() => messagesFor(request), /does not support this message attachment/, mime);
+  }
+  const systemInstruction = { parts: [inlineAttachment('text/plain', 'fixture')] };
+  assert.throws(() => messagesFor({ systemInstruction }), /System instructions must contain text/);
+});
+
 test('places attachments after all parallel tool results and before later messages', () => {
   const request = { contents: [
     { role: 'user', parts: [{ text: 'Compare.' }] },
@@ -239,7 +350,7 @@ test('places attachments after all parallel tool results and before later messag
 });
 
 test('retries a request that failed before any response, up to five times', async () => {
-  const { postStream } = require('../lab/provider-wire.cjs');
+  const { postStream } = require('../lab/provider-transport.cjs');
   const reset = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('other side closed'), { code: 'ECONNRESET' }) });
   let calls = 0;
   const ok = { ok: true };
@@ -256,14 +367,15 @@ test('retries a request that failed before any response, up to five times', asyn
   assert.equal(calls, 6);
 });
 
-test('does not replay a ChatGPT subscription generation accepted by an upstream that disconnects', async context => {
+test('does not replay a ChatGPT subscription generation whose HTTP response stream disconnects', { timeout: 4000 }, async context => {
   const received = [];
   const server = http.createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    received.push(JSON.parse(Buffer.concat(chunks)));
+    received.push({ method: request.method, body: JSON.parse(Buffer.concat(chunks)) });
     if (received.length === 1) {
-      request.socket.destroy();
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write('data: {"type":"response.output_text.delta","delta":"partial"}\n\n');
       return;
     }
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -275,25 +387,36 @@ test('does not replay a ChatGPT subscription generation accepted by an upstream 
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const fetchLocally = globalThis.fetch;
-  context.mock.method(globalThis, 'fetch', (url, options) => {
-    assert.equal(url, 'https://api.openai.com/v1/responses');
-    return fetchLocally(`http://127.0.0.1:${server.address().port}/responses`, options);
+  directForTest(context);
+  redirectUpstream(context.mock, url => {
+    assert.equal(url.href, 'https://api.openai.com/v1/responses');
+    return new URL(`http://127.0.0.1:${server.address().port}/responses`);
   });
   const { generateResponses } = require('../lab/responses.cjs');
-  const outcome = await generateResponses({
+  const diagnostics = [];
+  const partial = [];
+  await assert.rejects(generateResponses({
     connection: { authType: 'siwc', model: 'gpt-6.2-sol' },
     request: { contents: [{ role: 'user', parts: [{ text: 'Fixture' }] }] },
-    onChunk() {},
-  }).catch(error => error);
+    onChunk(chunk) {
+      partial.push(...chunk.candidates[0].content.parts.map(part => part.text));
+      server.closeAllConnections();
+    },
+    onTransportFailure: error => diagnostics.push(error),
+  }), /aborted · ECONNRESET · HTTP 200 · format=SSE · last_event=response\.output_text\.delta · end=read_error/);
+  assert.deepEqual(partial, ['partial']);
   assert.equal(received.length, 1);
-  assert.equal(received[0].model, 'gpt-6.2-sol');
-  assert.match(outcome.message, /UND_ERR_SOCKET|ECONNRESET/);
-  assert.match(outcome.message, /未自动重发/);
+  assert.equal(received[0].method, 'POST');
+  assert.equal(received[0].body.model, 'gpt-6.2-sol');
+  assert.equal(diagnostics.length, 1);
+  assert.equal(diagnostics[0].stage, 'response_stream');
+  assert.equal(diagnostics[0].httpStatus, 200);
+  assert.equal(diagnostics[0].code, 'ECONNRESET');
+  assert.equal(diagnostics[0].retry, undefined);
 });
 
 test('can retry subscription transport failures that occur before the body could be sent', async () => {
-  const { postStream } = require('../lab/provider-wire.cjs');
+  const { postStream } = require('../lab/provider-transport.cjs');
   const failures = [
     { code: 'EAI_AGAIN', syscall: 'getaddrinfo' },
     { code: 'ECONNREFUSED', syscall: 'connect' },
@@ -316,7 +439,7 @@ test('can retry subscription transport failures that occur before the body could
 });
 
 test('retries a subscription request whose connection closes during the TLS handshake', async context => {
-  const { postStream } = require('../lab/provider-wire.cjs');
+  const { postStream } = require('../lab/provider-transport.cjs');
   let connections = 0;
   const server = net.createServer(socket => {
     connections += 1;
@@ -333,18 +456,18 @@ test('retries a subscription request whose connection closes during the TLS hand
 });
 
 test('does not retry a request the caller cancelled', async () => {
-  const { postStream } = require('../lab/provider-wire.cjs');
+  const { postStream } = require('../lab/provider-transport.cjs');
   const controller = new AbortController();
   controller.abort();
   let calls = 0;
   await assert.rejects(postStream('https://example.test', { signal: controller.signal }, {
-    delay: 0, fetch: async () => { calls += 1; throw new DOMException('aborted', 'AbortError'); },
-  }));
-  assert.equal(calls, 1);
+    delay: 0, fetch: async () => { calls += 1; },
+  }), { name: 'AbortError' });
+  assert.equal(calls, 0);
 });
 
 test('cancelling during the retry delay ends the request immediately', { timeout: 2000 }, async () => {
-  const { postStream } = require('../lab/provider-wire.cjs');
+  const { postStream } = require('../lab/provider-transport.cjs');
   const controller = new AbortController();
   let calls = 0;
   const request = postStream('https://example.test', { signal: controller.signal }, {
@@ -357,4 +480,20 @@ test('cancelling during the retry delay ends the request immediately', { timeout
   setImmediate(() => controller.abort());
   await assert.rejects(request, { name: 'AbortError' });
   assert.equal(calls, 1);
+});
+
+test('modelFailureMessage includes uppercase system error codes without exposing internal codes', () => {
+  const { modelFailureMessage } = require('../lab/model-provider-error.cjs');
+  assert.equal(
+    modelFailureMessage(Object.assign(new Error('aborted'), { code: 'ECONNRESET' })),
+    'aborted · ECONNRESET',
+  );
+  assert.equal(
+    modelFailureMessage(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })),
+    'read ECONNRESET',
+  );
+  assert.equal(
+    modelFailureMessage(Object.assign(new Error('ChatGPT 拒绝了请求。 (HTTP 403)'), { code: 'siwc_request_failed' })),
+    'ChatGPT 拒绝了请求。 (HTTP 403)',
+  );
 });

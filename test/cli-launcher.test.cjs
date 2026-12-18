@@ -22,6 +22,8 @@ test('the CLI initializes its own catalogue and asks headless users to select a 
   const env = { HOME: dir, AGY_LAB_CLI_HOME: path.join(dir, 'config'), PATH: process.env.PATH };
   const cli = (...args) => run(process.execPath, [path.resolve(__dirname, '../lab/cli-launcher.cjs'), ...args], { env });
   await assert.rejects(cli('--remote-control'), /agy-lab mode google/);
+  await assert.rejects(cli('login', '--status'), /agy-lab mode google/);
+  await assert.rejects(cli('logout'), /agy-lab mode google/);
   for (const flags of [[], ['--new-project'], ['--model', 'work'], ['--']]) {
     await assert.rejects(cli(...flags, 'remote-control', 'status'), /仅支持当前会话远控/);
   }
@@ -58,6 +60,7 @@ test('the speed commands accept listed model IDs and control subscription varian
   fs.writeFileSync(path.join(dir, 'connections.json'), JSON.stringify([
     { id: 'luna', model: 'gpt-6-luna', auth: 'chatgpt', effortOverride: ['high'] },
     { id: 'api', model: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1' },
+    { id: 'plain', model: 'glm-5.3', baseUrl: 'https://proxy.example/v1' },
   ]));
   const listed = async () => (await cli('models')).stdout.split('\n').filter(line => line.startsWith('agy-ext-luna'));
   const standard = 'agy-ext-luna-high\tgpt-6-luna · ChatGPT 订阅 (High)';
@@ -74,7 +77,11 @@ test('the speed commands accept listed model IDs and control subscription varian
   assert.deepEqual(await listed(), [standard, ultraFast]);
   assert.match((await cli('ultra-fast', 'agy-ext-luna-ultrafast-high', 'off')).stdout, /仅提供普通版/);
   assert.deepEqual(await listed(), [standard]);
-  await assert.rejects(cli('fast', 'api', 'on'), /仅适用于 ChatGPT 订阅/);
+  assert.match((await cli('fast', 'api', 'on')).stdout, /提供普通版和 Fast 版/);
+  assert.match((await cli('models')).stdout, /^agy-ext-api-fast-/m);
+  assert.match((await cli('fast', 'api', 'off')).stdout, /仅提供普通版/);
+  assert.doesNotMatch((await cli('models')).stdout, /^agy-ext-api-fast-/m);
+  await assert.rejects(cli('fast', 'plain', 'on'), /仅适用于 ChatGPT 订阅或 GPT API 连接/);
   await assert.rejects(cli('ultra-fast', 'api', 'on'), /仅适用于 ChatGPT 订阅/);
   await assert.rejects(cli('ultra-fast', 'luna', 'bad'), /agy-lab ultra-fast <模型 ID>/);
 });
@@ -189,6 +196,12 @@ test('Google mode hands the official CLI an isolated sign-in and a local split p
   const data = path.join(home, 'data');
   fs.mkdirSync(path.join(product, 'bin'), { recursive: true });
   const report = path.join(home, 'report.json');
+  const overrides = {
+    GEMINI_API_KEY: 'should-not-pass', AGY_ADC_AUTH: '1', USE_AICODE: '1',
+    AICODE_ENDPOINT_URL: 'https://aicode.invalid', AGY_USE_BAIC_FETCH_CONFIG: '1',
+    AGY_ENABLE_SHARED_SERVER: '1', AGY_ENABLE_HUB: '1', AGY_CDE_SEAMLESS_AUTH: '1', AGY_UNIFIED_LOGIN: '1',
+  };
+  const strippedKeys = [...Object.keys(overrides), 'TEST_PROVIDER_KEY'];
   // Stands in for the official CLI: records what it was given and calls one Lab model.
   fs.writeFileSync(path.join(product, 'bin', 'agy'), `#!${process.execPath}
 const fs = require('node:fs');
@@ -196,7 +209,7 @@ const body = { model: 'agy-ext-work', project: 'fixture', request: { contents: [
 fetch(process.env.CLOUD_CODE_URL + '/v1internal:streamGenerateContent?alt=sse', {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
 }).then(reply => reply.text()).then(text => {
-  const keys = ['CLOUD_CODE_URL', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'GEMINI_API_KEY', 'AGY_ADC_AUTH', 'TEST_PROVIDER_KEY'];
+  const keys = ['CLOUD_CODE_URL', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', ...${JSON.stringify(strippedKeys)}];
   fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify({
     args: process.argv.slice(2), env: Object.fromEntries(keys.map(key => [key, process.env[key]])), text,
   }));
@@ -219,7 +232,7 @@ fetch(process.env.CLOUD_CODE_URL + '/v1internal:streamGenerateContent?alt=sse', 
   fs.writeFileSync(path.join(data, 'connections.json'), JSON.stringify([{ id: 'work', model: 'fixture',
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'TEST_PROVIDER_KEY' }]));
   const env = { HOME: home, AGY_LAB_CLI_HOME: data, PATH: process.env.PATH, TEST_PROVIDER_KEY: 'local-only-test',
-    GEMINI_API_KEY: 'should-not-pass', AGY_ADC_AUTH: '1' };
+    ...overrides };
   const launcher = path.resolve(__dirname, '../lab/cli-launcher.cjs');
   const runner = path.join(home, 'run.cjs');
   fs.writeFileSync(runner, `require(${JSON.stringify(launcher)}).main(process.argv.slice(2), ${JSON.stringify(product)})` +
@@ -230,11 +243,16 @@ fetch(process.env.CLOUD_CODE_URL + '/v1internal:streamGenerateContent?alt=sse', 
   const { args, env: seen, text } = JSON.parse(fs.readFileSync(report, 'utf8'));
   assert.match(seen.CLOUD_CODE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(seen.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
-  for (const key of ['GEMINI_API_KEY', 'AGY_ADC_AUTH', 'TEST_PROVIDER_KEY']) assert.equal(seen[key], undefined);
+  for (const key of strippedKeys) assert.equal(seen[key], undefined, key);
   assert.deepEqual(args.slice(-4), ['--model', 'agy-ext-work', '-p', 'hello']);
   assert.ok(!args.includes('--settings'));
   assert.match(text, /SPLIT_OK/);
   assert.deepEqual(calls, [{ model: 'fixture', auth: 'Bearer local-only-test' }]);
+  await cli('login', '--status');
+  const login = JSON.parse(fs.readFileSync(report, 'utf8'));
+  assert.deepEqual(login.args, ['--gemini_dir', path.join(data, 'gemini'), '--app_data_dir', 'agy-lab-cli',
+    'login', '--status']);
+  assert.equal(login.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
   await assert.rejects(cli('--remote-control', '-p', 'hello'), /需要交互终端/);
   await assert.rejects(cli('--remote-control', 'remote-control', 'status'), /仅支持当前会话远控/);
   await cli('--remote-control', '--model', 'work', '-i', 'remote-control');
@@ -244,9 +262,9 @@ fetch(process.env.CLOUD_CODE_URL + '/v1internal:streamGenerateContent?alt=sse', 
   assert.equal(remote.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
   assert.equal(remote.env.TEST_PROVIDER_KEY, undefined);
   assert.match(remote.text, /SPLIT_OK/);
-  assert.deepEqual(calls[1], { model: 'fixture', auth: 'Bearer local-only-test' });
+  assert.deepEqual(calls.at(-1), { model: 'fixture', auth: 'Bearer local-only-test' });
   fs.writeFileSync(path.join(product, 'install.json'), JSON.stringify({ googleLogin: false }));
-  await assert.rejects(cli('mode', 'google'), /不支持 Google 登录/);
+  await assert.rejects(cli('mode', 'google'), /不支持 Google 登录.*INSTALL-CLI\.txt/);
 });
 
 test('holds local service messages until the CLI exits and cleans up after a hangup', {

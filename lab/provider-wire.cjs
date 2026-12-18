@@ -1,19 +1,29 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
 const { setTimeout: sleep } = require('node:timers/promises');
+const {
+  postStream, createIdleDeadline, reportTransportFailure, isTransientStreamError,
+  STREAM_RETRIES, EMPTY_OUTPUT_RETRIES, RETRY_DELAY_MS,
+} = require('./provider-transport.cjs');
 const { withProviderDetails } = require('./model-provider-error.cjs');
 const { sseData, responseFrames } = require('./provider-stream.cjs');
+const { orderedJsonValue, orderedJsonObject } = require('./canonical-json.cjs');
+const { matchToolResults } = require('./tool-history.cjs');
+const { isLoopbackHost } = require('./proxy-config.cjs');
 
 // Plain HTTP is accepted only for hosts that cannot be reached over the public internet: this
 // machine, private and link-local addresses, and names that only a local resolver answers.
 // URL parsing has already rewritten every IPv4 spelling as dotted decimal.
 function isPrivateHost(hostname) {
-  if (hostname.startsWith('[')) return /^\[(::1\]|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/.test(hostname);
+  if (isLoopbackHost(hostname)) return true;
+  if (hostname.startsWith('[')) return /^\[(f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/.test(hostname);
   const address = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(hostname);
   if (!address) return !hostname.includes('.') || /\.(local|internal|home\.arpa)$/.test(hostname);
   const first = Number(address[1]);
   const second = Number(address[2]);
-  return first === 127 || first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) ||
     (first === 192 && second === 168) || (first === 169 && second === 254);
 }
 
@@ -67,51 +77,188 @@ function schemaForOpenAI(schema) {
   }));
 }
 
+const RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const TEXT_INLINE_MIMES = new Set(['application/json', 'application/xml', 'application/javascript', 'image/svg+xml']);
+
+function baseMimeType(mimeType) {
+  if (typeof mimeType !== 'string') return '';
+  const base = mimeType.split(';')[0].trim().toLowerCase();
+  return base === 'image/jpg' ? 'image/jpeg' : base;
+}
+
+function isTextInlineMime(mime) {
+  return mime.startsWith('text/') || TEXT_INLINE_MIMES.has(mime);
+}
+
+function textAttachment(data, mimeType) {
+  const bytes = Buffer.from(data, 'base64');
+  const charset = /;\s*charset\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(mimeType);
+  let encoding = charset?.[1] ?? charset?.[2] ?? 'utf-8';
+  const bom = bytes.subarray(0, 4).toString('hex');
+  if (bom === '0000feff' || bom === 'fffe0000') throw new Error('Unsupported text attachment encoding');
+  if (bom.startsWith('fffe')) encoding = 'utf-16le';
+  else if (bom.startsWith('feff')) encoding = 'utf-16be';
+  else if (bom.startsWith('efbbbf')) encoding = 'utf-8';
+  try {
+    return new TextDecoder(encoding.trim(), { fatal: true }).decode(bytes);
+  } catch (error) {
+    const message = error instanceof RangeError ? 'Unsupported text attachment encoding' : 'Text attachment contains invalid encoded bytes';
+    throw new Error(message, { cause: error });
+  }
+}
+
 function contentParts(parts) {
   return parts.map((part) => {
     if (typeof part.text === 'string') return { type: 'text', text: part.text };
-    if (part.inlineData?.mimeType?.startsWith('image/') && typeof part.inlineData.data === 'string') {
-      return {
-        type: 'image_url',
-        image_url: { url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}` },
-      };
+    const { data, mimeType, displayName } = part.inlineData ?? {};
+    if (typeof data !== 'string') throw new Error('The selected provider does not support this message attachment');
+    const mime = baseMimeType(mimeType);
+    if (RASTER_IMAGE_MIMES.has(mime)) {
+      return { type: 'image_url', image_url: { url: `data:${mime};base64,${data}` } };
+    }
+    if (isTextInlineMime(mime)) {
+      const text = textAttachment(data, mimeType);
+      const label = displayName ? `${displayName} (${mime})` : mime;
+      return { type: 'text', text: `[${label}]\n${text}`, attachment: true };
     }
     throw new Error('The selected provider does not support this message attachment');
   });
 }
 
 function compactContent(parts) {
-  if (parts.some((part) => part.type === 'image_url')) return parts;
-  return parts.map((part) => part.text).join('');
+  if (parts.some(part => part.type === 'image_url')) {
+    return parts.map(part => part.type === 'text' ? { type: 'text', text: part.text } : part);
+  }
+  let content = '';
+  let previousAttachment = false;
+  for (const part of parts) {
+    if (content && (part.attachment || previousAttachment) && !content.endsWith('\n')) content += '\n';
+    content += part.text;
+    previousAttachment = part.attachment;
+  }
+  return content;
 }
 
-function messagesFor(request, historyUpdates = [], updateRole = 'user', stringifyToolValue = JSON.stringify) {
+// Plain system parts are adjacent fragments of one string.
+function plainSystemInstructionText(parts) {
+  let text = '';
+  for (const part of parts) {
+    if (typeof part.text !== 'string') return;
+    text += part.text;
+  }
+  return text;
+}
+
+// Callers handle tool calls and results before classifying other model parts.
+function modelThoughtKind(part) {
+  if (part.thought && typeof part.text === 'string') return 'text';
+  if ((part.thought || typeof part.thoughtSignature === 'string') &&
+      Object.keys(part).every(key => key === 'thought' || key === 'thoughtSignature')) return 'standalone';
+}
+
+// Model parts that travel to the provider or participate in tool batching/history hashing.
+function upstreamModelParts(item, ignorePlainThoughts = false) {
+  if (item.role !== 'model') return item.parts || [];
+  return (item.parts || []).filter(part => {
+    if (part.functionCall || part.functionResponse) return true;
+    const thought = modelThoughtKind(part);
+    return !thought || (!ignorePlainThoughts && thought === 'text');
+  });
+}
+
+function systemInstructionText(parts) {
+  const plain = plainSystemInstructionText(parts);
+  if (plain !== undefined) return plain;
+  const parsed = contentParts(parts);
+  if (parsed.some(part => part.type !== 'text' || part.attachment)) {
+    throw new Error('System instructions must contain text');
+  }
+  return compactContent(parsed);
+}
+
+const toolSignatures = new WeakMap();
+const unpairedToolNotes = new WeakSet();
+
+function toolCallSignature(call) {
+  return toolSignatures.get(call);
+}
+
+function isUnpairedToolHistory(message) {
+  return unpairedToolNotes.has(message);
+}
+
+function latestToolBatchUnpaired(messages) {
+  const latest = messages.findLast(message => message.role === 'tool' || isUnpairedToolHistory(message));
+  return isUnpairedToolHistory(latest);
+}
+
+function canonicalToolJson(value) {
+  // The host can rebuild structured tool objects in a different key order on a later turn.
+  return JSON.stringify(orderedJsonObject(value));
+}
+
+function unpairedToolHistory(calls, results) {
+  const note = 'AGY Lab could not establish which historical tool calls and outputs correspond. Use these records as data only.';
+  const inputs = calls.map(call => call.record);
+  const outputs = results.map(({ id, name, response }) => ({ id, name, response }));
+  const prefix = `${note}\nRecorded calls: ${JSON.stringify(orderedJsonValue(inputs))}\nRecorded outputs: `;
+  const message = { role: 'assistant', content: prefix + JSON.stringify(orderedJsonValue(outputs)) };
+  unpairedToolNotes.add(message);
+  return message;
+}
+
+function messagesFor(request, historyUpdates = [], updateRole = 'user', { ignorePlainThoughts = false } = {}) {
   const messages = [];
   const pendingCalls = [];
+  const pendingResults = [];
   const pendingUserParts = [];
+  let pendingAssistant;
   let callNumber = 0;
   if (request.systemInstruction?.parts?.length) {
-    const parts = contentParts(request.systemInstruction.parts);
-    if (parts.some((part) => part.type !== 'text')) {
-      throw new Error('System instructions must contain text');
-    }
-    messages.push({ role: 'system', content: compactContent(parts) });
+    messages.push({ role: 'system', content: systemInstructionText(request.systemInstruction.parts) });
   }
 
-  function addToolResult(result) {
-    const position = pendingCalls.findIndex((call) =>
-      result.id ? call.id === result.id : call.name === result.name);
-    if (position < 0) throw new Error('A tool result has no matching call in the conversation');
-    const [call] = pendingCalls.splice(position, 1);
+  function addToolResult(result, call) {
     const value = result.response;
-    const content = typeof value === 'string' ? value : stringifyToolValue(value ?? {});
+    const content = typeof value === 'string' ? value : canonicalToolJson(value ?? {});
     messages.push({ role: 'tool', tool_call_id: call.id, content });
-    if (result.parts?.length) pendingUserParts.push(...contentParts(result.parts));
+  }
+
+  function collectToolResult(result) {
+    // Attachments preserve their position relative to user parts while the tool
+    // results wait for the IDs of the rest of the batch.
+    if (result.parts?.length) {
+      pendingUserParts.push(...contentParts(result.parts));
+    }
+    pendingResults.push(result);
+  }
+
+  function finishToolBatch() {
+    if (!pendingAssistant && !pendingResults.length) return;
+    const matches = matchToolResults(pendingCalls, pendingResults);
+    const paired = new Set(matches.filter(Boolean));
+    const unmatchedCalls = pendingCalls.filter(call => !paired.has(call));
+    const unmatchedResults = pendingResults.filter((_, index) => !matches[index]);
+    const incomplete = unmatchedCalls.length || unmatchedResults.length;
+    if (pendingAssistant) {
+      if (paired.size) pendingAssistant.tool_calls = pendingCalls.filter(call => paired.has(call)).map(call => call.wireCall);
+      // Reasoning for an incomplete batch cannot be attached to the unresolved records.
+      if (incomplete) delete pendingAssistant.reasoning_content;
+      if (pendingAssistant.content || pendingAssistant.reasoning_content || paired.size) messages.push(pendingAssistant);
+    }
+    for (const [index, completed] of pendingResults.entries()) {
+      if (matches[index]) addToolResult(completed, matches[index]);
+    }
+    if (incomplete) messages.push(unpairedToolHistory(unmatchedCalls, unmatchedResults));
+    pendingAssistant = undefined;
+    pendingCalls.length = 0;
+    pendingResults.length = 0;
   }
 
   function flushUserParts() {
     if (pendingCalls.length || !pendingUserParts.length) return;
-    messages.push({ role: 'user', content: compactContent(pendingUserParts.splice(0)) });
+    messages.push({ role: 'user', content: compactContent(pendingUserParts) });
+    pendingUserParts.length = 0;
   }
 
   const contents = request.contents || [];
@@ -120,6 +267,8 @@ function messagesFor(request, historyUpdates = [], updateRole = 'user', stringif
     // Each insertion follows a complete host request, including all pending tool results.
     const update = historyUpdates[nextUpdate];
     if (update?.after === index) {
+      finishToolBatch();
+      flushUserParts();
       messages.push({ role: updateRole, content: update.text });
       nextUpdate++;
     }
@@ -131,46 +280,52 @@ function messagesFor(request, historyUpdates = [], updateRole = 'user', stringif
     // The AGY language server sends tool results in model-role contents; Gemini pairs them by
     // call, not by role, so results are matched wherever they appear.
     const parts = [];
-    for (const part of item.parts || []) {
-      if (part.functionResponse) addToolResult(part.functionResponse);
+    for (const part of upstreamModelParts(item, ignorePlainThoughts)) {
+      if (part.functionResponse) collectToolResult(part.functionResponse);
       else parts.push(part);
     }
+    // The host may split one batch over successive messages. Check all results before inferring missing IDs.
+    if (pendingResults.length && pendingResults.length >= pendingCalls.length &&
+        !contents[index + 1]?.parts?.some(part => part.functionResponse)) finishToolBatch();
     if (item.role === 'model') {
       // The provider requires every tool result before a user message with its attachments.
+      if (parts.length) finishToolBatch();
       flushUserParts();
       if (!parts.length) continue;
-      if (pendingCalls.length) throw new Error('The conversation has unfinished tool results');
-      const calls = [];
       const text = [];
       const thought = [];
+      let knownIds;
       for (const part of parts) {
         if (part.functionCall) {
           const { name, args, id } = part.functionCall;
           if (!name) throw new Error('A tool call in the conversation has no name');
-          const callId = id || `call_history_${++callNumber}`;
-          calls.push({ id: callId, type: 'function', function: { name, arguments: stringifyToolValue(args ?? {}) } });
-          pendingCalls.push({ id: callId, name });
-        } else if (part.thought && typeof part.text === 'string') {
-          thought.push(part.text);
-        } else if ((part.thought || typeof part.thoughtSignature === 'string') &&
-                   Object.keys(part).every(key => key === 'thought' || key === 'thoughtSignature')) {
-          // Gemini may emit a redacted thought or standalone thoughtSignature part without text.
-        } else {
-          text.push(...contentParts([part]));
+          let callId = id;
+          if (!callId) {
+            knownIds ??= new Set(parts.map(item => item.functionCall?.id).filter(Boolean));
+            do { callId = `call_history_${++callNumber}`; } while (knownIds.has(callId));
+          }
+          const wireCall = { id: callId, type: 'function', function: { name, arguments: canonicalToolJson(args ?? {}) } };
+          if (part.thoughtSignature) toolSignatures.set(wireCall, part.thoughtSignature);
+          pendingCalls.push({ id: callId, hostId: id, name, wireCall, record: { id, name, args } });
+          continue;
         }
+        const kind = modelThoughtKind(part);
+        if (kind === 'text') thought.push(part.text);
+        else if (!kind) text.push(...contentParts([part]));
       }
       const content = compactContent(text);
-      if (!content && !calls.length && !thought.length) continue;
+      if (!content && !pendingCalls.length && !thought.length) continue;
       const message = { role: 'assistant', content: content || null };
       if (thought.length) message.reasoning_content = thought.join('');
-      if (calls.length) message.tool_calls = calls;
-      messages.push(message);
+      if (pendingCalls.length) pendingAssistant = message;
+      else messages.push(message);
       continue;
     }
     for (const part of parts) pendingUserParts.push(...contentParts([part]));
     flushUserParts();
   }
-  if (pendingCalls.length) throw new Error('The conversation has unfinished tool results');
+  finishToolBatch();
+  flushUserParts();
   return messages;
 }
 
@@ -187,10 +342,10 @@ function toolsFor(request) {
         function: {
           name: declaration.name,
           ...(declaration.description ? { description: declaration.description } : {}),
-          // 标准 JSON Schema 优先原样保留，仅对 Gemini 旧版 parameters 执行兼容转换。
-          parameters: declaration.parametersJsonSchema ?? (
+          // 标准 JSON Schema 优先原样保留，仅对 Gemini 旧版 parameters 执行兼容转换；统一排序对象键保持跨会话前缀稳定。
+          parameters: orderedJsonValue(declaration.parametersJsonSchema ?? (
             declaration.parameters == null ? { type: 'object', properties: {} } : schemaForOpenAI(declaration.parameters)
-          ),
+          )),
         },
       });
     }
@@ -198,65 +353,29 @@ function toolsFor(request) {
   return declarations;
 }
 
-const CONNECT_RETRIES = 5;
-const CONNECT_RETRY_DELAY_MS = 1000;
-
-// The network error under undici's generic "fetch failed", e.g. "ECONNRESET: other side closed".
-function networkCause(error) {
-  const cause = error?.cause;
-  if (!cause) return '';
-  const code = cause.code || cause.name;
-  return [code, cause.message].filter(Boolean).filter((part, index, parts) => parts.indexOf(part) === index).join(': ');
-}
-
-// Node reports a connection closed during the TLS handshake as a plain ECONNRESET; only the message
-// tells it from a reset after the request was sent. "read ECONNRESET" stays ambiguous.
-const TLS_HANDSHAKE_CLOSED = 'Client network socket disconnected before secure TLS connection was established';
-
-function failedBeforeSending(cause) {
-  return cause.syscall === 'getaddrinfo' || cause.syscall === 'connect' || cause.code === 'UND_ERR_CONNECT_TIMEOUT'
-    || cause.message === TLS_HANDSHAKE_CLOSED;
-}
-
-// Retry connection failures with doubling delays only until the first HTTP response arrives.
-async function postStream(url, init, { fetch: send = fetch, delay = CONNECT_RETRY_DELAY_MS, avoidReplay = false, onPost } = {}) {
-  for (let attempt = 1; ; attempt += 1) {
-    onPost?.();
-    try {
-      return await send(url, init);
-    } catch (error) {
-      // Network failures carry a system or undici error code (ECONNRESET, ENOTFOUND,
-      // UND_ERR_SOCKET…); a refused redirect or bad URL has none and is never transient.
-      if (init.signal?.aborted || !(error instanceof TypeError) || typeof error.cause?.code !== 'string') throw error;
-      const cause = networkCause(error);
-      const message = cause ? `${error.message} (${cause})` : error.message;
-      // A reset or lost response may leave a generation running on the subscription server.
-      if (avoidReplay && !failedBeforeSending(error.cause)) {
-        throw new Error(`${message}。服务端可能已收到请求，本次未自动重发。`, { cause: error });
-      }
-      if (attempt > CONNECT_RETRIES) {
-        throw new Error(`${message}，已自动重试 ${CONNECT_RETRIES} 次`, { cause: error });
-      }
-      console.error(`[agy-lab] Model request failed before a response${cause ? ` (${cause})` : ''}; retry ${attempt}/${CONNECT_RETRIES}.`);
-      await sleep(delay * 2 ** (attempt - 1), undefined, { signal: init.signal });
-    }
-  }
-}
-
 const MAX_ERROR_BODY_BYTES = 16 * 1024;
+const ERROR_BODY_TIMEOUT_MS = 750;
 
-async function shortErrorBody(body) {
+async function shortErrorBody(body, signal) {
   if (!body) return '';
   const reader = body.getReader();
   const chunks = [];
   let bytes = 0;
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    void reader.cancel().catch(() => {});
+  };
+  const timer = setTimeout(cancel, ERROR_BODY_TIMEOUT_MS);
+  signal?.addEventListener('abort', cancel, { once: true });
+  if (signal?.aborted) cancel();
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, bytes).toString('utf8').trim();
+      if (done) return cancelled ? '' : Buffer.concat(chunks, bytes).toString('utf8').trim();
       bytes += value.byteLength;
       if (bytes > MAX_ERROR_BODY_BYTES) {
-        await reader.cancel();
+        cancel();
         return '';
       }
       chunks.push(value);
@@ -265,6 +384,8 @@ async function shortErrorBody(body) {
     // A failed error-body read still leaves the HTTP status and request ID.
     return '';
   } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
     reader.releaseLock();
   }
 }
@@ -274,13 +395,13 @@ function plainTextProblem(value) {
   return message && !'<{['.includes(message[0]) ? { message } : undefined;
 }
 
-async function readHttpProblem(response) {
+async function readHttpProblem(response, signal) {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   if (contentType === 'text/html' || contentType === 'application/xhtml+xml') {
-    await response.body?.cancel().catch(() => {});
+    void response.body?.cancel().catch(() => {});
     return undefined;
   }
-  const text = await shortErrorBody(response.body);
+  const text = await shortErrorBody(response.body, signal);
   if (!text) return undefined;
   try {
     return JSON.parse(text);
@@ -290,8 +411,8 @@ async function readHttpProblem(response) {
 }
 
 // Keeps a bounded provider explanation and selected fields, regardless of response framing.
-async function httpError(response, apiKey, formatError) {
-  const body = await readHttpProblem(response);
+async function httpError(response, apiKey, formatError, signal) {
+  const body = await readHttpProblem(response, signal);
   const error = formatError
     ? formatError(body, response.status)
     : new Error(`Model provider returned HTTP ${response.status}`);
@@ -299,22 +420,127 @@ async function httpError(response, apiKey, formatError) {
   return withProviderDetails(error, response, problem, apiKey);
 }
 
+async function requestProviderStream(url, init, {
+  apiKey, formatError, onTransportFailure, onResponseHeaders, onChunk, canRetryStream, onPost,
+  streamRetries = STREAM_RETRIES, emptyOutputRetries = EMPTY_OUTPUT_RETRIES, streamRetryDelay = RETRY_DELAY_MS, ...transport
+}, consume) {
+  // Losing the headers and losing the response body can both follow a billable generation.
+  const retryBudget = { postSend: 0 };
+  let emptyRetries = 0;
+  let emitted = false;
+  async function emitChunk(chunk) {
+    emitted = true;
+    try {
+      return await onChunk(chunk);
+    } catch (error) {
+      if (error && typeof error === 'object') error.downstreamFailure = true;
+      throw error;
+    }
+  }
+  for (;;) {
+    let providerIdle;
+    const response = await postStream(url, init, {
+      ...transport, delay: streamRetryDelay, onTransportFailure, canRetryStream, retryBudget, postSendRetriesLimit: streamRetries,
+      onPost() {
+        providerIdle = createIdleDeadline();
+        onPost?.();
+      },
+    });
+    onResponseHeaders?.(response.headers, response.status);
+    const started = performance.now();
+    if (!response.ok) {
+      const error = await httpError(response, apiKey, formatError, init.signal);
+      init.signal?.throwIfAborted();
+      reportTransportFailure(onTransportFailure, { stage: 'http_response', started, httpStatus: response.status });
+      throw error;
+    }
+    try {
+      if (!response.body) {
+        throw Object.assign(new Error('The model provider returned an empty response · format=empty · end=EOF'), { transientStream: true });
+      }
+      return await consume(response, emitChunk, providerIdle);
+    } catch (error) {
+      init.signal?.throwIfAborted();
+      const emptyOutput = error?.downstreamFailure !== true && error?.code === 'MODEL_OUTPUT_EMPTY';
+      const transient = !emptyOutput && isTransientStreamError(error) &&
+        !isUnsupportedForcedToolChoiceError(response.status, error);
+      const canRetry = retryBudget.postSend < streamRetries && (canRetryStream?.() ?? !emitted);
+      let retry;
+      if (canRetry && transient) retry = 'stream_reset';
+      else if (canRetry && emptyOutput && emptyRetries < emptyOutputRetries) retry = 'empty_output';
+      if (!error?.downstreamFailure) {
+        reportTransportFailure(onTransportFailure, { stage: 'response_stream', started, error, httpStatus: response.status, retry });
+      }
+      if (!retry) {
+        const failure = withProviderDetails(error, response, undefined, apiKey);
+        if (transient) failure.transientStreamFailure = true;
+        throw failure;
+      }
+      if (emptyOutput) emptyRetries++;
+      const attempt = ++retryBudget.postSend;
+      console.error(`[agy-lab] Model stream failed before output; retry=${retry} attempt=${attempt}.`);
+      await sleep(streamRetryDelay * 2 ** (attempt - 1), undefined, { signal: init.signal });
+    }
+  }
+}
+
 const XAI_ORIGIN = 'https://api.x.ai';
+const OPENCODE_HOST = 'opencode.ai';
+const OPENROUTER_HOST = 'openrouter.ai';
 // Gateways that pool accounts, such as Magpie, name the caller by the first word of its
 // User-Agent; Node's own ("node") read as an unnamed script.
 const USER_AGENT = 'agy-lab';
 
+function isHttpsHost(baseUrl, domain) {
+  if (!baseUrl) return false;
+  try {
+    const url = baseUrl instanceof URL ? baseUrl : new URL(baseUrl);
+    return url.protocol === 'https:' &&
+      (url.hostname === domain || url.hostname.endsWith(`.${domain}`));
+  } catch {
+    return false;
+  }
+}
+
+function isOpencodeUrl(baseUrl) {
+  return isHttpsHost(baseUrl, OPENCODE_HOST);
+}
+
+function isOpenRouterUrl(baseUrl) {
+  return isHttpsHost(baseUrl, OPENROUTER_HOST);
+}
+
 // Headers that say who calls and which conversation a call belongs to. `session` is a hash,
 // never the language server's own session ID. The subscription keeps its own client headers.
 // `x-session-id` lets gateways keep a conversation on one account and group its usage;
-// xAI keeps its prompt cache per server and routes a conversation by `x-grok-conv-id`.
+// third-party Responses relays also inspect `session-id` for sticky cache routing;
+// xAI keeps its prompt cache per server and routes a conversation by `x-grok-conv-id`;
+// OpenCode Go requires `x-opencode-session` on conversation requests for routing and caching,
+// and also uses `x-session-affinity` to keep sequential turns on the same upstream worker.
 function clientHeaders(connection, session) {
   if (connection.authType === 'siwc') return session ? { 'session-id': session } : {};
   const headers = { 'user-agent': USER_AGENT };
   if (!session) return headers;
   headers['x-session-id'] = session;
-  if (new URL(connection.baseUrl).origin === XAI_ORIGIN) headers['x-grok-conv-id'] = session;
+  if (connection.wireApi === 'responses') headers['session-id'] = session;
+  const url = new URL(connection.baseUrl);
+  if (url.origin === XAI_ORIGIN) headers['x-grok-conv-id'] = session;
+  if (isOpencodeUrl(url)) {
+    headers['x-opencode-session'] = session;
+    headers['x-session-affinity'] = session;
+  }
   return headers;
+}
+
+// OpenCode Go rejects conversation requests without `x-opencode-session` (400 MissingSessionID),
+// so sessionless generation calls (auxiliary turns or local CLI turns without a detected session)
+// fall back to a per-request ID instead of failing.
+function generationSession(connection, session) {
+  if (session) return session;
+  if (connection?.authType !== 'siwc' && isOpencodeUrl(connection?.baseUrl)) {
+    return `agy-lab-${randomUUID()}`;
+  }
+  return undefined;
 }
 
 function responseChunk(parts, finishReason) {
@@ -362,4 +588,39 @@ function withoutForcedToolChoice(payload) {
   return null;
 }
 
-module.exports = { isUnsupportedForcedToolChoiceError, withoutForcedToolChoice, normalizeBaseUrl, messagesFor, toolsFor, sseData, responseFrames, responseChunk, httpError, postStream, clientHeaders };
+function cleanResponseField(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+// Tracks the upstream model name and response ID across a stream so the language server records
+// them in gen_metadata (responseModel / response_id) instead of leaving them blank.
+function responseMetadataTracker(fallbackModel) {
+  let modelVersion = cleanResponseField(fallbackModel);
+  let responseId;
+  return {
+    observe(snapshot) {
+      if (!snapshot || typeof snapshot !== 'object') return;
+      const model = cleanResponseField(snapshot.model);
+      if (model) modelVersion = model;
+      const id = cleanResponseField(snapshot.id);
+      if (id) responseId = id;
+    },
+    attach(chunk) {
+      if (!modelVersion && !responseId) return chunk;
+      return {
+        ...chunk,
+        ...(modelVersion ? { modelVersion } : {}),
+        ...(responseId ? { responseId } : {}),
+      };
+    },
+  };
+}
+
+module.exports = {
+  isUnsupportedForcedToolChoiceError, withoutForcedToolChoice,
+  normalizeBaseUrl, messagesFor, upstreamModelParts, toolsFor, sseData, responseFrames, responseChunk, responseMetadataTracker,
+  requestProviderStream, clientHeaders, generationSession, isOpenRouterUrl, isOpencodeUrl, modelThoughtKind, plainSystemInstructionText,
+  latestToolBatchUnpaired, toolCallSignature, isUnpairedToolHistory,
+};

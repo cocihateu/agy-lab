@@ -20,6 +20,20 @@ function stateDirectory(t) {
   return directory;
 }
 
+function localFixture(t) {
+  // Node runs after hooks in registration order. Flush the inventory before deleting its directory.
+  let runtime;
+  t.after(() => runtime?.close());
+  const state = stateDirectory(t);
+  return {
+    state,
+    async start(connections) {
+      runtime = await startCliRuntime(connections, state);
+      return runtime;
+    },
+  };
+}
+
 async function serve(handler) {
   const server = http.createServer(handler);
   server.listen(0, '127.0.0.1');
@@ -93,8 +107,8 @@ function sessionInstruction(state, id, rule) {
   ].join('\n\n') }] };
 }
 
-test('local sessions route independently and adopt lasting instruction changes', async t => {
-  const state = stateDirectory(t);
+test('local sessions route independently and keep instruction updates checkpointed', async t => {
+  const { state, start } = localFixture(t);
   const calls = [];
   const provider = await serve(async (req, res) => {
     const bytes = [];
@@ -105,53 +119,57 @@ test('local sessions route independently and adopt lasting instruction changes',
   });
   t.after(() => provider.close());
   const connection = { id: '12345678-abcd', model: 'runtime-test', baseUrl: provider.url + '/v1' };
-  const runtime = await startCliRuntime({ listConnections: () => [connection], getConnection: async () => connection }, state);
-  t.after(() => runtime.close());
+  const runtime = await start({ listConnections: () => [connection], getConnection: async () => connection });
   const firstId = '11111111-1111-4111-8111-111111111111';
   const secondId = '22222222-2222-4222-8222-222222222222';
-  async function send(id, rule, systemInstruction = sessionInstruction(state, id, rule), currentRuntime = runtime) {
+  const defaultContents = [{ role: 'user', parts: [{ text: 'same input' }] }];
+  async function send(id, rule, {
+    systemInstruction = sessionInstruction(state, id, rule),
+    contents = defaultContents,
+    currentRuntime = runtime,
+  } = {}) {
     const endpoint = `http://127.0.0.1:${currentRuntime.port}/v1beta/models/agy-ext-12345678abcd:streamGenerateContent`;
     const response = await fetch(endpoint, {
       method: 'POST', headers: { 'x-goog-api-key': currentRuntime.key },
       body: JSON.stringify({
         sessionId: 'caller-supplied-session-id', systemInstruction,
-        contents: [{ role: 'user', parts: [{ text: 'same input' }] }],
+        contents,
         tools: [{ functionDeclarations: [{ name: 'read_file', parameters: { type: 'OBJECT' } }] }],
       }),
     });
     assert.equal(response.status, 200);
     await response.text();
   }
+  const turn2 = [...defaultContents, { role: 'model', parts: [{ text: 'ok' }] }, { role: 'user', parts: [{ text: 'next 1' }] }];
+  const turn3 = [...turn2, { role: 'model', parts: [{ text: 'ok' }] }, { role: 'user', parts: [{ text: 'next 2' }] }];
   await send(firstId, 'old');
   await send(secondId, 'other');
-  await send(firstId, 'new');
+  await send(firstId, 'new', { contents: turn2 });
   await send(secondId, 'other');
-  await send(firstId, 'new');
-  await send(firstId, 'new');
+  await send(firstId, 'new', { contents: turn3 });
   const firstRoute = calls[0].headers['x-session-id'];
   const secondRoute = calls[1].headers['x-session-id'];
   assert.ok(firstRoute);
   assert.ok(secondRoute);
   assert.notEqual(firstRoute, secondRoute);
   assert.deepEqual(calls.map(call => call.headers['x-session-id']), [
-    firstRoute, secondRoute, firstRoute, secondRoute, firstRoute, firstRoute,
+    firstRoute, secondRoute, firstRoute, secondRoute, firstRoute,
   ]);
   assert.match(calls[2].body.messages[0].content, /Active rule: old/);
   assert.match(calls[2].body.messages.at(-1).content, /Active rule: new/);
   assert.match(calls[3].body.messages[0].content, /Active rule: other/);
-  for (const call of calls.slice(4)) {
-    assert.match(call.body.messages[0].content, /Active rule: new/);
-    assert.doesNotMatch(call.body.messages.at(-1).content, /System instructions update/);
-  }
+  assert.match(calls[4].body.messages[0].content, /Active rule: old/);
+  assert.deepEqual(calls[4].body.messages.slice(0, calls[2].body.messages.length), calls[2].body.messages);
+  assert.doesNotMatch(calls[4].body.messages.at(-1).content, /System instructions update/);
   const untrusted = sessionInstruction(state, firstId, 'old');
   untrusted.parts[0].text = untrusted.parts[0].text.replace('Artifact Directory Path:', 'Unknown Path:');
-  await send(firstId, 'old', untrusted);
+  await send(firstId, 'old', { systemInstruction: untrusted });
   assert.equal(calls.at(-1).headers['x-session-id'], undefined);
   const secondRuntime = await separateRuntime(t, state, connection);
   const previousCalls = calls.length;
   await Promise.all([
-    send(firstId, 'new'),
-    send(secondId, 'other', sessionInstruction(state, secondId, 'other'), secondRuntime),
+    send(firstId, 'new', { contents: turn3 }),
+    send(secondId, 'other', { systemInstruction: sessionInstruction(state, secondId, 'other'), currentRuntime: secondRuntime }),
   ]);
   assert.deepEqual(calls.slice(previousCalls).map(call => call.headers['x-session-id']).sort(),
     [firstRoute, secondRoute].sort());
@@ -159,7 +177,7 @@ test('local sessions route independently and adopt lasting instruction changes',
 });
 
 test('independent CLI runtime uses its configured provider for tool calls', async t => {
-  const state = stateDirectory(t);
+  const { start } = localFixture(t);
   const calls = [];
   const provider = await serve(async (req, res) => {
     const bytes = [];
@@ -186,14 +204,13 @@ test('independent CLI runtime uses its configured provider for tool calls', asyn
     baseUrl: provider.url + '/v1',
     apiKey: 'fixture-provider-key',
   };
-  const runtime = await startCliRuntime({
+  const runtime = await start({
     listConnections: () => [connection],
     getConnection: async id => {
       assert.equal(id, connection.id);
       return connection;
     },
-  }, state);
-  t.after(() => runtime.close());
+  });
   const endpoint = `http://127.0.0.1:${runtime.port}`;
   const headers = { 'x-goog-api-key': runtime.key };
   assert.equal((await fetch(endpoint + '/models')).status, 401);
@@ -259,7 +276,7 @@ async function concurrentCliState(t, mode) {
     const output = index <= 2 ? [
       { type: 'reasoning', encrypted_content: 'private-reasoning-' + index },
       { type: 'function_call', call_id: 'call_' + index, name: 'read_file', arguments: '{"Path":"fixture.txt"}' },
-    ] : [];
+    ] : [{ type: 'message', content: [{ type: 'output_text', text: 'Done' }] }];
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(events([
       { type: 'response.completed', response: { status: 'completed', output } },
@@ -309,13 +326,13 @@ async function concurrentCliState(t, mode) {
     await send(resumed, index === 0 ? 'a' : 'b', ['read_file'], [user, { role: 'model', parts: [call] }, result]);
     assert.ok(calls[index + 2].input.some(item =>
       item.type === 'reasoning' && item.encrypted_content === 'private-reasoning-' + callNumber));
-    assert.deepEqual(calls[index + 2].tools.map(tool => tool.name).sort(), ['first_tool', 'read_file', 'second_tool']);
+    assert.deepEqual(calls[index + 2].tools.map(tool => tool.name), ['read_file']);
   }
   await resumed.close();
 }
 
 for (const mode of ['google', 'local']) {
-  test(`${mode} CLI processes merge tools and replay both reasoning histories after restart`, t => concurrentCliState(t, mode));
+  test(`${mode} CLI processes keep tools isolated per session and replay both reasoning histories after restart`, t => concurrentCliState(t, mode));
 }
 
 test('concurrent Google CLI catalogues keep separate model numbers across terminals', async t => {
@@ -625,7 +642,7 @@ test('existing local reasoning references survive when session routing is introd
     const output = calls.length === 1 ? [
       { type: 'reasoning', encrypted_content: 'existing-private-reasoning' },
       { type: 'function_call', call_id: 'call_existing', name: 'read_file', arguments: '{}' },
-    ] : [];
+    ] : [{ type: 'message', content: [{ type: 'output_text', text: 'Done' }] }];
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(events([{ type: 'response.completed', response: { status: 'completed', output } }]));
   });
@@ -655,7 +672,7 @@ test('existing local reasoning references survive when session routing is introd
 test('official CLI uses the same cache route when continuing or resuming a session', {
   skip: !process.env.AGY_TEST_CLI || process.platform === 'win32', timeout: 90000,
 }, async t => {
-  const state = stateDirectory(t);
+  const { state, start } = localFixture(t);
   const calls = [];
   const provider = await serve(async (req, res) => {
     const bytes = [];
@@ -666,8 +683,7 @@ test('official CLI uses the same cache route when continuing or resuming a sessi
   });
   t.after(() => provider.close());
   const connection = { id: '12345678-abcd', model: 'runtime-test', baseUrl: provider.url + '/v1' };
-  const runtime = await startCliRuntime({ listConnections: () => [connection], getConnection: async () => connection }, state);
-  t.after(() => runtime.close());
+  const runtime = await start({ listConnections: () => [connection], getConnection: async () => connection });
   const id = 'agy-ext-12345678abcd';
   const config = path.join(state, 'settings.json');
   fs.writeFileSync(config, JSON.stringify({
@@ -711,7 +727,7 @@ test('official CLI uses the same cache route when continuing or resuming a sessi
 test('official CLI executes a tool within the independent runtime', {
   skip: !process.env.AGY_TEST_CLI || process.platform === 'win32', timeout: 45000,
 }, async t => {
-  const state = stateDirectory(t);
+  const { state, start } = localFixture(t);
   const fixture = path.join(state, 'fixture.txt');
   fs.writeFileSync(fixture, 'standalone cli file');
   const calls = [];
@@ -734,8 +750,7 @@ test('official CLI executes a tool within the independent runtime', {
   });
   t.after(() => provider.close());
   const connection = { id: '12345678-abcd', model: 'runtime-test', baseUrl: provider.url + '/v1' };
-  const runtime = await startCliRuntime({ listConnections: () => [connection], getConnection: async () => connection }, state);
-  t.after(() => runtime.close());
+  const runtime = await start({ listConnections: () => [connection], getConnection: async () => connection });
   const id = 'agy-ext-12345678abcd';
   const config = path.join(state, 'settings.json');
   fs.writeFileSync(config, JSON.stringify({

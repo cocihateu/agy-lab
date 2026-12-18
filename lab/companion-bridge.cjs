@@ -70,7 +70,17 @@ async function openBridge({ profileDir, loadModule = url => import(url) }) {
       assertEnabled(plugins, 'agy-powertools'); assertEnabled(plugins, PLUGIN);
     };
     const route = { ...registry.route,
-      handle(envelope, response) { assertActive(); return registry.route.handle(envelope, response); },
+      handle(envelope, response) {
+        try { assertActive(); } catch (error) {
+          console.error('[native-route]', error.message);
+          if (!response.headersSent && !response.writableEnded) {
+            response.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+            response.end(JSON.stringify({ error: { code: 503, message: 'Local model route unavailable; review companion configuration.' } }));
+          }
+          return;
+        }
+        return registry.route.handle(envelope, response);
+      },
       rewriteCatalogue(catalogue) { assertActive(); return registry.route.rewriteCatalogue(catalogue); },
     };
     return { registry, route, companion, desktop, powertoolsDir, companionDir, dataDir, profileDir, assertActive };

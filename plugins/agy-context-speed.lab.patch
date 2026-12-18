@@ -107,7 +107,6 @@ index 81e63a4..236355e 100644
    };
  }
 diff --git agy-context-speed/sidecars/monitor/app.js agy-context-speed/sidecars/monitor/app.js
-index f0dc83a..db2c272 100644
 --- agy-context-speed/sidecars/monitor/app.js
 +++ agy-context-speed/sidecars/monitor/app.js
 @@ -1,8 +1,9 @@
@@ -117,7 +116,7 @@ index f0dc83a..db2c272 100644
  
  let sessionId = '', loading = false, listSignature = '', breakdownSignature = '';
 -let selectedModelId = '', activeSessionId = '', lastSnapshot = null, modelBarSignature = '';
-+let lastSnapshot = null, metricKey = '';
++let lastSnapshot = null, metricSessionId, metricModelKey;
  // 宿主通过 URL 把当前打开的会话 ID 交给 preload，自动模式据此跟随。
  const conversationId = window.sidecar?.conversationId || '';
  
@@ -239,13 +238,16 @@ index f0dc83a..db2c272 100644
      $('chartArea').setAttribute('d', '');
      $('chartLine').setAttribute('d', '');
      avgLine.setAttribute('visibility', 'hidden');
-@@ -300,277 +309,154 @@ function setupChartHover() {
+@@ -300,277 +309,182 @@ function setupChartHover() {
      const p = nearest.pt;
      const parts = [`${p.tps.toFixed(1)} t/s`, `${fmt(p.outputTokens)} tok`];
      if (p.ttftSeconds != null) parts.push(`首字 ${p.ttftSeconds.toFixed(1)}s`);
 -    if (!selectedModelId && p.modelName && (lastSnapshot?.models?.length || 0) > 1) {
 -      parts.push(shortModelName(p.modelName));
 -    }
++    if (!metricModelKey && p.modelName && (lastSnapshot?.models?.length || 0) > 1) {
++      parts.push(p.modelName);
++    }
      set('chartHover', parts.join(' · '));
    });
  
@@ -311,9 +313,11 @@ index f0dc83a..db2c272 100644
 -  nodes.push(costSpan, tail);
 -  return nodes;
 +function modelBreakdown(m, group) {
-+  return { key: `${group}:${m.id}`, name: m.name, total: m.total, calls: m.calls, sub: true, tip: [
++  return { key: `${group}:${m.key ?? m.id}`, name: m.name, total: m.total, calls: m.calls, sub: true, tip: [
 +    `${m.name} · ${m.calls} 次调用`,
++    m.source && `来源：${m.source}`,
 +    `入 ${fmt(m.inputTokens)} · 缓 ${fmt(m.cachedTokens)} · 出 ${fmt(m.outputTokens)}`,
++    group === 'third-party' && !m.priced && '未收录费率，仅统计用量',
 +    m.rates && `最近费率：入 $${m.rates.input} / 缓 $${m.rates.cached} / 出 $${m.rates.output}（每 1M）`,
 +  ] };
  }
@@ -479,6 +483,20 @@ index f0dc83a..db2c272 100644
 -    btn.classList.toggle('active', active);
 -    btn.setAttribute('aria-selected', String(active));
 -  }
++function thirdPartyRows(cost) {
++  if (!cost?.totalCalls) return [];
++  const subtotal = {
++    key: 'third-party', name: '第三方模型', total: cost.total, calls: cost.totalCalls,
++    tip: [
++      `总计 ${fmt(cost.tokens.total)} tok · ${cost.totalCalls} 次调用`,
++      cost.subagentCalls > 0 && `其中子代理 ${cost.subagentCalls} 次调用`,
++      '金额为等价 API 费用，不代表实际账单。',
++      cost.unpricedCalls > 0 && `${cost.unpricedCalls} 次未计价，仍计入用量。`,
++    ],
++  };
++  return [subtotal, ...cost.models.map(m => modelBreakdown(m, 'third-party'))];
++}
++
 +function modelRows(view, sub) {
 +  const cost = view.cost;
 +  const tokens = cost.tokens;
@@ -508,9 +526,11 @@ index f0dc83a..db2c272 100644
 -    dot.className = 'live-dot';
 -    btn.append(dot);
 +function renderCost(view) {
-+  const subagents = lastSnapshot?.totals.subagents;
 +  const modelView = view?.key ? view : null;
-+  const rows = !lastSnapshot || !view ? [] : modelView ? modelRows(modelView, subagents) : breakdownRows(lastSnapshot.cost, subagents);
++  const subagents = lastSnapshot?.totals.subagents;
++  let rows = [];
++  if (modelView) rows = modelRows(modelView, subagents);
++  else if (view) rows = [...breakdownRows(lastSnapshot.cost, subagents), ...thirdPartyRows(lastSnapshot.thirdParty)];
 +  const sig = JSON.stringify(rows);
 +  if (sig !== breakdownSignature) {
 +    breakdownSignature = sig;
@@ -535,7 +555,10 @@ index f0dc83a..db2c272 100644
 +      ? `未收录部分模型费率（${cost.unrecognizedModels.join('、')}），金额仅计入已识别的 ${cost.pricedCalls}/${cost.totalCalls} 次。`
 +      : `部分调用未能匹配模型记录，金额仅计入已识别的 ${cost.pricedCalls}/${cost.totalCalls} 次。`;
 +  }
-+  $('nativeCostSection').hidden = !rows.length;
++  if (!note && !modelView && lastSnapshot?.thirdParty?.unpricedCalls > 0) {
++    note = `外部模型有 ${lastSnapshot.thirdParty.unpricedCalls} 次未收录费率，仍计入用量。`;
++  }
++  $('sessionCostSection').hidden = !rows.length;
 +  set('costNote', note);
 +  $('costNote').hidden = !note;
  }
@@ -589,10 +612,14 @@ index f0dc83a..db2c272 100644
 -  contextPanel.renderCalls(s.calls, { modelId: selectedModelId, multiModel: (s.models?.length || 0) > 1 });
 -  renderDetailsTail(target.performance, s.totals, s.cost || {}, s.models || []);
 +  const { context: c, performance: p, totals: t } = view;
-+  const nextKey = JSON.stringify([lastSnapshot.session.id, view.key]);
-+  if (metricKey !== nextKey) { clearChartHover(); metricKey = nextKey; }
++  if (metricSessionId !== lastSnapshot.session.id || metricModelKey !== view.key) {
++    metricSessionId = lastSnapshot.session.id;
++    metricModelKey = view.key;
++    clearChartHover();
++  }
 +  const scope = view.key ? '本模型' : '整场会话';
 +  renderSpeedGauge(p);
++  if (p.mode === 'effective') set('speedNote', '按端到端耗时估算，含首字等待与缓冲。');
 +  renderContextRingAndDetails(c);
 +  renderOutput(p, t, scope);
 +  renderCacheHit(c, t, scope);
@@ -637,7 +664,7 @@ index f0dc83a..db2c272 100644
  }
  
  async function saveWindows(patch) {
-@@ -584,8 +470,9 @@ async function saveWindows(patch) {
+@@ -584,8 +498,9 @@ async function saveWindows(patch) {
    } catch (e) { set('error', `保存时间设置失败：${String(e?.message || e).slice(0, 80)}`); }
  }
  
@@ -649,12 +676,11 @@ index f0dc83a..db2c272 100644
  const windowsPanel = window.__agyWindowsUI({
    $, set, fmt, usd, shortStart, fullWhen, toDatetimeInput, fmtSpan, saveWindows,
  });
-@@ -602,17 +489,20 @@ async function refresh() {
+@@ -602,17 +517,20 @@ async function refresh() {
      const result = await r.json();
      updateSessions(result.sessions || [], result.auto, result.snapshot?.session);
      render(result);
--    windowsPanel.render(result.windows);
-+    windowsPanel.render(result.windows, lastSnapshot?.thirdParty);
+     windowsPanel.render(result.windows);
 +    tooltip.render();
      set('error', '');
    } catch (e) {
@@ -672,7 +698,7 @@ index f0dc83a..db2c272 100644
    try {
      const r = await fetch('/api/context-limit/next', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-@@ -621,7 +511,7 @@ const cycleLimit = async () => {
+@@ -621,7 +539,7 @@ const cycleLimit = async () => {
  };
  
  setupChartHover();
@@ -737,7 +763,6 @@ index 57dda3c..d16e8ad 100644
      const time = document.createElement('span');
      time.className = 'call-time';
 diff --git agy-context-speed/sidecars/monitor/index.html agy-context-speed/sidecars/monitor/index.html
-index 2253ffe..3cdea35 100644
 --- agy-context-speed/sidecars/monitor/index.html
 +++ agy-context-speed/sidecars/monitor/index.html
 @@ -7,6 +7,7 @@
@@ -905,7 +930,7 @@ index 2253ffe..3cdea35 100644
 -      <span class="kv-label">首字延迟</span>
 -      <span class="kv-val" id="detailTtft">—</span>
 -    </div>
-+  <section class="details native-cost" id="nativeCostSection" aria-label="会话费用" hidden>
++  <section class="details native-cost" id="sessionCostSection" aria-label="会话费用" hidden>
      <div id="sessionBreakdown" class="breakdown"></div>
      <div class="note" id="costNote" hidden></div>
    </section>
@@ -918,7 +943,7 @@ index 2253ffe..3cdea35 100644
          <button id="toggleWinSettings" class="settings-btn" type="button" data-tip="订阅与周期校准" aria-label="订阅与周期校准" aria-expanded="false">
            <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
              <circle cx="8" cy="8" r="2.2"/>
-@@ -151,7 +157,24 @@
+@@ -151,7 +157,23 @@
      <div class="note" id="winNote" hidden></div>
    </section>
  
@@ -926,13 +951,12 @@ index 2253ffe..3cdea35 100644
 +  <section class="summary" aria-labelledby="thirdPartyHeading">
 +    <div class="sum-bar">
 +      <div id="thirdPartyTabs" class="segmented" role="tablist" aria-label="第三方模型统计周期">
-+        <button id="thirdPartySessionTab" class="seg-tab active" data-third="session" type="button" role="tab" aria-controls="thirdPartyPanel" aria-selected="true">本会话</button>
-+        <button id="thirdPartyWeekTab" class="seg-tab" data-third="week" type="button" role="tab" aria-controls="thirdPartyPanel" aria-selected="false" tabindex="-1">本周</button>
++        <button id="thirdPartyWeekTab" class="seg-tab active" data-third="week" type="button" role="tab" aria-controls="thirdPartyPanel" aria-selected="true">本周</button>
 +        <button id="thirdPartyMonthTab" class="seg-tab" data-third="month" type="button" role="tab" aria-controls="thirdPartyPanel" aria-selected="false" tabindex="-1">本月</button>
 +      </div>
 +      <b tabindex="0" id="thirdPartyCost" class="sum-cost">—</b>
 +    </div>
-+    <div id="thirdPartyPanel" role="tabpanel" aria-labelledby="thirdPartySessionTab">
++    <div id="thirdPartyPanel" role="tabpanel" aria-labelledby="thirdPartyWeekTab">
 +      <div id="thirdPartyModels" class="rank-list"></div>
 +      <div id="thirdPartyNote" class="note" hidden></div>
 +    </div>
@@ -943,6 +967,159 @@ index 2253ffe..3cdea35 100644
 +<div id="csTooltip" role="tooltip" hidden></div>
  </body>
  </html>
+diff --git agy-context-speed/sidecars/monitor/lab-speed-core.mjs agy-context-speed/sidecars/monitor/lab-speed-core.mjs
+new file mode 100644
+index 0000000..45ecd34
+--- /dev/null
++++ agy-context-speed/sidecars/monitor/lab-speed-core.mjs
+@@ -0,0 +1,147 @@
++// Shared with the standalone Context & Speed patch; keep that embedded copy in sync.
++export const SPEED_SAMPLE = 20;
++export const MIN_STREAM_MS = 500;
++export const MIN_SHORT_STREAM_MS = 100;
++export const MIN_STREAM_OUTPUT = 20;
++export const BUFFERED_TAIL_MAX_MS = 1500;
++export const BUFFERED_TAIL_MAX_RATIO = 0.06;
++export const BUFFERED_TAIL_MIN_OUTPUT = 500;
++const SUSTAINED_MIN_MS = 3000;
++const SUSTAINED_MIN_OUTPUT = 100;
++const MIN_OUTLIER_SAMPLES = 5;
++
++const positive = value => Number.isFinite(value) && value > 0 ? value : null;
++const round = value => Number(value.toFixed(1));
++
++export function isBufferedTailFlush(output, streamMs, durationMs) {
++  return durationMs > 0 && streamMs > 0 && streamMs < BUFFERED_TAIL_MAX_MS
++    && streamMs / durationMs < BUFFERED_TAIL_MAX_RATIO && output >= BUFFERED_TAIL_MIN_OUTPUT;
++}
++
++export function isAuxRequest(request) {
++  return request?.kind === 'compaction' || request?.role === 'compaction'
++    || request?.kind === 'checkpoint' || request?.role === 'checkpoint';
++}
++
++function effectiveDuration(streamMs, ttftMs, durationMs) {
++  if (streamMs != null && ttftMs != null) return ttftMs + streamMs;
++  if (streamMs == null || durationMs > streamMs) return durationMs;
++  return null;
++}
++
++function classify(request, index) {
++  const out = positive(Number(request?.outputTokens));
++  if (out == null || isAuxRequest(request)) return null;
++  const streamMs = positive(request.streamingMs);
++  const ttftMs = positive(request.ttftMs);
++  const effectiveMs = effectiveDuration(streamMs, ttftMs, positive(request.durationMs));
++  const bufferedTail = isBufferedTailFlush(out, streamMs, effectiveMs);
++  const stream = !bufferedTail && out >= MIN_STREAM_OUTPUT;
++  return {
++    request, source: request.source, idx: index + 1, out, streamMs, ttftMs, effectiveMs, bufferedTail,
++    sustainedStream: stream && streamMs >= MIN_STREAM_MS,
++    shortStream: stream && streamMs >= MIN_SHORT_STREAM_MS,
++  };
++}
++
++function quantile(sorted, fraction) {
++  const index = (sorted.length - 1) * fraction;
++  const lower = Math.floor(index);
++  const upper = Math.ceil(index);
++  return sorted[lower] + (sorted[upper] - sorted[lower]) * (index - lower);
++}
++
++function median(values) {
++  return values.length ? quantile(values.sort((a, b) => a - b), 0.5) : null;
++}
++
++function tukeyUpperFence(values) {
++  if (values.length < MIN_OUTLIER_SAMPLES) return Infinity;
++  const sorted = [...values].sort((a, b) => a - b);
++  const q1 = quantile(sorted, 0.25);
++  const q3 = quantile(sorted, 0.75);
++  return Math.max(q3 + 1.5 * (q3 - q1), q3 * 1.25);
++}
++
++export function filterSpeedOutliers(items, {
++  groupBy, tpsOf = item => item.out * 1000 / item.streamMs,
++  streamMsOf = item => item.streamMs, outOf = item => item.out,
++  effectiveMsOf = item => item.effectiveMs,
++} = {}) {
++  const groups = new Map();
++  for (const item of items) {
++    const key = groupBy?.(item);
++    if (!groups.has(key)) groups.set(key, []);
++    groups.get(key).push({ item, tps: tpsOf(item), streamMs: streamMsOf(item),
++      out: outOf(item), effectiveMs: effectiveMsOf(item) });
++  }
++  const kept = new Set();
++  for (const measured of groups.values()) {
++    const sustained = measured.filter(m => m.streamMs >= SUSTAINED_MIN_MS && m.out >= SUSTAINED_MIN_OUTPUT);
++    const sustainedTps = sustained.map(m => m.tps);
++    const sustainedRef = sustained.length >= MIN_OUTLIER_SAMPLES
++      ? tukeyUpperFence(sustainedTps) : Math.max(...sustainedTps);
++    const withoutBursts = measured.filter(m => {
++      const short = m.streamMs < SUSTAINED_MIN_MS || m.out < SUSTAINED_MIN_OUTPUT;
++      return !(sustained.length && short && m.effectiveMs > 0 && m.streamMs > 0 &&
++        m.streamMs < m.effectiveMs * 0.5 && m.tps > sustainedRef * 2);
++    });
++    const fence = tukeyUpperFence(withoutBursts.map(m => m.tps));
++    for (const measurement of withoutBursts) {
++      if (measurement.tps <= fence) kept.add(measurement.item);
++    }
++  }
++  return items.filter(item => kept.has(item));
++}
++
++function historyPoint({ request, idx, tps, out, ttftMs, usedDurationMs }, mode) {
++  return {
++    idx, tps, outputTokens: out, thinkingTokens: request.thinkingTokens ?? null, ttftMs,
++    durationMs: usedDurationMs, mode, model: request.model || '',
++    timestampMs: request.timestampMs ?? null, retries: request.retries || 0,
++  };
++}
++
++export function analyzePureStreamSpeed(items = [], { peakGroup } = {}) {
++  const calls = items.map(classify).filter(Boolean);
++  const sustained = calls.filter(item => item.sustainedStream);
++  const streamed = sustained.length ? sustained : calls.filter(item => item.shortStream);
++  const streaming = streamed.length > 0;
++  let pool = streaming ? streamed : calls.filter(item => item.effectiveMs != null);
++  let peak = null;
++  if (streaming) {
++    pool = filterSpeedOutliers(pool, { groupBy: item => peakGroup?.(item.request) });
++    for (const item of pool) peak = Math.max(peak ?? 0, round(item.out * 1000 / item.streamMs));
++  }
++  let mode = 'unavailable';
++  if (pool.length) mode = streaming ? 'streaming' : 'effective';
++  const sample = pool.slice(-SPEED_SAMPLE).map(item => {
++    const usedDurationMs = streaming ? item.streamMs : item.effectiveMs;
++    return { ...item, usedDurationMs, tps: round(item.out * 1000 / usedDurationMs) };
++  });
++  let tps = null;
++  if (streaming) {
++    const output = sample.reduce((sum, item) => sum + item.out, 0);
++    const duration = sample.reduce((sum, item) => sum + item.usedDurationMs, 0);
++    tps = round(output * 1000 / duration);
++  } else if (sample.length) {
++    tps = round(median(sample.map(item => item.out * 1000 / item.usedDurationMs)));
++    peak = Math.max(...sample.map(item => item.tps));
++  }
++  const last = calls.at(-1);
++  const lastInPool = streaming ? pool.includes(last) : last?.effectiveMs != null;
++  const lastTimedMs = lastInPool ? (streaming ? last.streamMs : last.effectiveMs) : null;
++  const ttfts = calls.filter(item => item.ttftMs != null);
++  const genuine = ttfts.filter(item => !item.bufferedTail);
++  return {
++    mode, tps, sample, sampleCount: sample.length, peakTps: peak,
++    lastTps: lastTimedMs ? round(last.out * 1000 / lastTimedMs) : null,
++    lastDurationMs: lastTimedMs ?? (streaming ? last?.effectiveMs ?? last?.streamMs : null) ?? null,
++    ttftMs: ttfts.at(-1)?.ttftMs ?? null,
++    ttftMedianMs: median((genuine.length ? genuine : ttfts).slice(-SPEED_SAMPLE).map(item => item.ttftMs)),
++    lastOutputTokens: last?.out ?? null,
++    lastThinkingTokens: last?.request.thinkingTokens ?? null,
++    lastResponseTokens: last?.request.responseTokens ?? null,
++    history: sample.map(item => historyPoint(item, mode)),
++  };
++}
 diff --git agy-context-speed/sidecars/monitor/main.mjs agy-context-speed/sidecars/monitor/main.mjs
 index 16c0a2d..e08d1ff 100644
 --- agy-context-speed/sidecars/monitor/main.mjs
@@ -963,7 +1140,6 @@ index 16c0a2d..e08d1ff 100644
  app.page('/styles.css', () => new Response(css(), { contentType: 'text/css; charset=utf-8' }));
  app.api('/api/telemetry', (data) => {
 diff --git agy-context-speed/sidecars/monitor/metrics.mjs agy-context-speed/sidecars/monitor/metrics.mjs
-index 808d114..077f885 100644
 --- agy-context-speed/sidecars/monitor/metrics.mjs
 +++ agy-context-speed/sidecars/monitor/metrics.mjs
 @@ -1,13 +1,14 @@
@@ -1082,8 +1258,13 @@ index 808d114..077f885 100644
    }));
  }
  
-+function buildTelemetryView(steps, turns, { fallbackLimit, endedAt, limit = null, systemTokens = null }) {
-+  const lastTurn = turns.at(-1);
++function telemetryContext(steps, turns, { fallbackLimit, limit = null, systemTokens = null }) {
++  return buildContextSnapshot(turns, {
++    limit: turns.findLast(t => t.maxContext > 0)?.maxContext || limit, fallbackLimit, limitTiers: LIMIT_TIERS, steps, systemTokens,
++  });
++}
++
++function buildTelemetryView(steps, turns, options, context = telemetryContext(steps, turns, options)) {
 +  let input = 0, cached = 0, output = 0;
 +  for (const turn of turns) {
 +    input += turn.input || 0;
@@ -1091,15 +1272,8 @@ index 808d114..077f885 100644
 +    output += turn.output || 0;
 +  }
 +  return {
-+    context: buildContextSnapshot(turns, {
-+      limit: turns.findLast(t => t.maxContext > 0)?.maxContext || limit, fallbackLimit, limitTiers: LIMIT_TIERS, steps, systemTokens,
-+    }),
-+    performance: {
-+      ...analyzeSpeed(steps, turns, endedAt),
-+      lastOutputTokens: lastTurn?.output ?? null,
-+      lastThinkingTokens: lastTurn?.thinking ?? null,
-+      lastResponseTokens: lastTurn?.response ?? null,
-+    },
++    context,
++    performance: analyzeSpeed(steps, turns, options.endedAt),
 +    totals: { input, cached, output, modelCalls: turns.length, cacheHitRate: cacheHitRate(input, cached) },
 +  };
 +}
@@ -1121,6 +1295,7 @@ index 808d114..077f885 100644
 +    groups.get(key).priced.push(entry);
 +    turnModels[i] = { id: key };
 +    turns[i].modelKey = key;
++    turns[i].modelId = modelId;
 +    turns[i].modelName = name;
 +    activeModelKey = key;
 +  }
@@ -1161,9 +1336,10 @@ index 808d114..077f885 100644
 -  cost.primaryCalls = recorded;
 -  cost.subagentTotal = 0;
 +  const viewOptions = { fallbackLimit, endedAt: options.endedAt };
-+  const totalView = buildTelemetryView(steps, turns, { ...viewOptions, limit });
-+  const systemTokens = totalView.context.composition?.system ?? null;
++  const context = telemetryContext(steps, turns, { ...viewOptions, limit });
++  const systemTokens = context.composition?.system ?? null;
 +  const { models, activeModelKey } = buildModelViews(steps, turns, priced, { ...viewOptions, systemTokens });
++  const totalView = buildTelemetryView(steps, turns, viewOptions, context);
 +  const nativePriced = priced.filter(t => !t.billing);
 +  const cost = aggregatePriced(nativePriced);
 +  const thirdParty = aggregateThirdParty(priced);
@@ -1286,53 +1462,64 @@ index 808d114..077f885 100644
    if (!all.length) return { status: 'empty', sessions: [], snapshot: null, message: '未找到 Antigravity 本地会话日志' };
    const opened = all.find(s => s.uuid === conversationId);
 diff --git agy-context-speed/sidecars/monitor/models.mjs agy-context-speed/sidecars/monitor/models.mjs
-index 436d343..200b712 100644
 --- agy-context-speed/sidecars/monitor/models.mjs
 +++ agy-context-speed/sidecars/monitor/models.mjs
 @@ -6,6 +6,8 @@ import { aggregatePriced } from './pricing.mjs';
  import { estimateComposition } from './context.mjs';
++import { MIN_STREAM_MS, MIN_STREAM_OUTPUT, SPEED_SAMPLE, analyzePureStreamSpeed, isBufferedTailFlush } from './lab-speed-core.mjs';
++export const MIN_STREAM_SECONDS = MIN_STREAM_MS / 1000;
++export { MIN_STREAM_OUTPUT, isBufferedTailFlush };
  
- const SPEED_SAMPLE = 20;
-+export const MIN_STREAM_SECONDS = 0.5;
-+const MIN_SHORT_STREAM_SECONDS = 0.1;
+-const SPEED_SAMPLE = 20;
  const MIN_ESTIMATE_SECONDS = 2;
  const MAX_ESTIMATE_SECONDS = 600;
  
-@@ -50,11 +52,16 @@ export function analyzeSpeed(steps, turns, endedAt) {
-   const calls = turns.filter(t => t.output > 0)
-     .map(t => ({ turn: t, seconds: callSeconds(steps, t, endedAt) }));
-   const timed = calls.filter(c => c.seconds);
+@@ -50,11 +52,14 @@ export function analyzeSpeed(steps, turns, endedAt) {
+-  const calls = turns.filter(t => t.output > 0)
+-    .map(t => ({ turn: t, seconds: callSeconds(steps, t, endedAt) }));
+-  const timed = calls.filter(c => c.seconds);
 -  const streamed = timed.filter(c => c.turn.timing.stream).slice(-SPEED_SAMPLE);
 -  const sample = streamed.length ? streamed : timed.slice(-SPEED_SAMPLE);
-+  const streamed = timed.filter(c => c.turn.timing.stream);
-+  // Tool calls can arrive all at once; dividing by the sub-millisecond burst is not throughput.
-+  const sustained = streamed.filter(c => c.seconds >= MIN_STREAM_SECONDS);
-+  const measured = sustained.length ? sustained : streamed.filter(c => c.seconds >= MIN_SHORT_STREAM_SECONDS);
-+  const sample = (streamed.length ? measured : timed).slice(-SPEED_SAMPLE);
-+  const mode = !sample.length ? 'unavailable' : streamed.length ? 'streaming' : 'effective';
-   const sum = (pick) => sample.reduce((total, c) => total + pick(c), 0);
+-  const sum = (pick) => sample.reduce((total, c) => total + pick(c), 0);
 -  const tps = streamed.length ? sum(c => c.turn.output) / sum(c => c.seconds)
 -    : sample.length ? median(sample.map(c => c.turn.output / c.seconds)) : null;
-+  let tps = null;
-+  if (mode === 'streaming') tps = sum(c => c.turn.output) / sum(c => c.seconds);
-+  if (mode === 'effective') tps = median(sample.map(c => c.turn.output / c.seconds));
-   const firstTokens = turns.map(t => t.timing.ttft).filter(v => v != null).slice(-SPEED_SAMPLE);
-   const last = calls.at(-1);
+-  const firstTokens = turns.map(t => t.timing.ttft).filter(v => v != null).slice(-SPEED_SAMPLE);
+-  const last = calls.at(-1);
++  const toMs = value => value > 0 ? value * 1000 : null;
++  const speed = analyzePureStreamSpeed(turns.map(turn => {
++    const { stream, ttft } = turn.timing;
++    // The upstream fallback reads stream first; omit it to recover the elapsed estimate.
++    const estimated = stream > 0 && ttft > 0 ? null
++      : callSeconds(steps, { ...turn, timing: { ...turn.timing, stream: null } }, endedAt);
++    return {
++      source: turn, outputTokens: turn.output, thinkingTokens: turn.thinking, responseTokens: turn.response,
++      streamingMs: toMs(stream), ttftMs: toMs(ttft), durationMs: toMs(estimated),
++    };
++  }));
++  const sample = speed.sample.map(c => ({ turn: c.source, seconds: c.usedDurationMs / 1000 }));
++  const firstTokens = speed.ttftMedianMs == null ? [] : [speed.ttftMedianMs / 1000];
    const history = sample.map(c => ({
-@@ -68,9 +75,10 @@ export function analyzeSpeed(steps, turns, endedAt) {
+@@ -68,9 +73,13 @@ export function analyzeSpeed(steps, turns, endedAt) {
    }));
    return {
-     tps: tps === null ? null : round1(tps),
+-    tps: tps === null ? null : round1(tps),
 -    mode: streamed.length ? 'streaming' : sample.length ? 'effective' : 'unavailable',
-+    mode,
-     sampleCount: sample.length,
+-    sampleCount: sample.length,
 -    lastTps: last?.seconds ? round1(last.turn.output / last.seconds) : null,
-+    lastTps: last?.seconds && (last.seconds >= MIN_STREAM_SECONDS || mode === 'effective')
-+      ? round1(last.turn.output / last.seconds) : null,
-     durationSeconds: last?.seconds ?? null,
-     ttftSeconds: last?.turn.timing.ttft ?? null,
+-    durationSeconds: last?.seconds ?? null,
+-    ttftSeconds: last?.turn.timing.ttft ?? null,
++    tps: speed.tps,
++    mode: speed.mode,
++    sampleCount: speed.sampleCount,
++    peakTps: speed.peakTps,
++    lastTps: speed.lastTps,
++    durationSeconds: speed.lastDurationMs == null ? null : speed.lastDurationMs / 1000,
++    ttftSeconds: speed.ttftMs == null ? null : speed.ttftMs / 1000,
++    lastOutputTokens: speed.lastOutputTokens,
++    lastThinkingTokens: speed.lastThinkingTokens,
++    lastResponseTokens: speed.lastResponseTokens,
      ttftMedianSeconds: firstTokens.length ? median(firstTokens) : null,
-@@ -143,7 +151,7 @@ export function detectModelRoles(steps, turns, turnModels) {
+@@ -143,7 +152,7 @@ export function detectModelRoles(steps, turns, turnModels) {
    return roles;
  }
  
@@ -1545,7 +1732,6 @@ index 0000000..6c7633c
 +window.__agyPanelControls = { createTooltip, createModelSwitcher, bindTabKeys, setTip, syncRows };
 +})();
 diff --git agy-context-speed/sidecars/monitor/pricing.mjs agy-context-speed/sidecars/monitor/pricing.mjs
-index 628f12b..cd16c06 100644
 --- agy-context-speed/sidecars/monitor/pricing.mjs
 +++ agy-context-speed/sidecars/monitor/pricing.mjs
 @@ -6,6 +6,55 @@
@@ -1573,14 +1759,14 @@ index 628f12b..cd16c06 100644
 +  [id, { name, tiers: [openAiTier(272_000, short), openAiTier(Infinity, long)] }]));
 +
 +// Subscription speed variants keep the same model and source for equivalent API estimates.
-+const EXTERNAL_LABEL = /^([\w./:@-]+) · (.+?)(?: \([^)]*\))?$/;
++const EXTERNAL_LABEL = /^(.+?) · (.+?)(?: \([^)]*\))?$/;
 +const EXTERNAL_ROUTE = /^agy-ext-[a-z0-9-]+$/i;
 +const SUBSCRIPTION_SOURCE = 'ChatGPT 订阅';
 +const OPENAI_SOURCES = new Set([SUBSCRIPTION_SOURCE, 'api.openai.com']);
 +
 +export function parseExternalModel(info) {
 +  const label = typeof info === 'string' ? info : info?.modelDisplayName;
-+  const matched = stripModelPath(label).match(EXTERNAL_LABEL);
++  const matched = String(label || '').trim().match(EXTERNAL_LABEL);
 +  if (matched) {
 +    const [, model, labelSource] = matched;
 +    const source = ['Fast', 'Ultra Fast'].some(speed => labelSource === `${SUBSCRIPTION_SOURCE} ${speed}`) ? SUBSCRIPTION_SOURCE : labelSource;
@@ -1614,10 +1800,10 @@ index 628f12b..cd16c06 100644
  const NAME_PATTERNS = [
 @@ -172,6 +222,8 @@ const stripModelPath = (raw) => String(raw || '')
  export function matchModelName(raw) {
++  const external = parseExternalModel(raw);
++  if (external) return openAiModelId(external);
    const cleaned = stripModelPath(raw);
    if (!cleaned) return null;
-+  const external = parseExternalModel(cleaned);
-+  if (external) return openAiModelId(external);
    for (const [pattern, id] of NAME_PATTERNS) {
      if (pattern.test(cleaned)) return id;
    }
@@ -2036,7 +2222,6 @@ index 900de6a..c2877ac 100644
    margin-top: 4px;
    color: var(--cs-muted);
 diff --git agy-context-speed/sidecars/monitor/windows-ui.js agy-context-speed/sidecars/monitor/windows-ui.js
-index 2f9d8ab..a9b4dcd 100644
 --- agy-context-speed/sidecars/monitor/windows-ui.js
 +++ agy-context-speed/sidecars/monitor/windows-ui.js
 @@ -3,6 +3,7 @@
@@ -2047,17 +2232,16 @@ index 2f9d8ab..a9b4dcd 100644
  const MODEL_DOTS = ['dot-blue', 'dot-orange', 'dot-green', 'dot-purple', 'dot-teal'];
  const POOL_DOTS = { gemini: 'dot-blue', claude: 'dot-orange' };
  
-@@ -34,7 +35,8 @@ function createWindowsPanel({
+@@ -34,7 +35,7 @@ function createWindowsPanel({
    let userPickedTab = false;
    let calScope = 'week';
    let lastWindows = null;
 -  let modelsSignature = '';
-+  let thirdScope = 'session';
-+  let sessionThirdParty;
++  let thirdScope = 'week';
    let poolCfgSignature = '';
  
    const poolCostText = (p) => (p.total != null ? usd(p.total) : (p.tokens?.total > 0 ? '—' : '$0.00'));
-@@ -99,7 +101,7 @@ function createWindowsPanel({
+@@ -99,7 +100,7 @@ function createWindowsPanel({
      head.className = 'pool-cfg-head';
      const title = document.createElement('span');
      title.textContent = p.name;
@@ -2066,7 +2250,7 @@ index 2f9d8ab..a9b4dcd 100644
      const actions = document.createElement('div');
      actions.className = 'pool-cfg-actions';
  
-@@ -110,9 +112,9 @@ function createWindowsPanel({
+@@ -110,9 +111,9 @@ function createWindowsPanel({
      resetBtn.type = 'button';
      resetBtn.className = 'mini-btn';
      resetBtn.textContent = '重置';
@@ -2078,7 +2262,7 @@ index 2f9d8ab..a9b4dcd 100644
      actions.append(cycle, resetBtn);
      head.append(title, actions);
  
-@@ -215,93 +217,146 @@ function createWindowsPanel({
+@@ -215,93 +216,145 @@ function createWindowsPanel({
      }
    }
  
@@ -2250,7 +2434,7 @@ index 2f9d8ab..a9b4dcd 100644
 +  }
 +
 +  function renderThirdParty() {
-+    const data = thirdScope === 'session' ? sessionThirdParty : lastWindows?.thirdParty?.[thirdScope];
++    const data = lastWindows?.thirdParty?.[thirdScope];
 +    const models = data?.models || [];
 +    for (const tab of $('thirdPartyTabs').children) {
 +      const selected = tab.dataset.third === thirdScope;
@@ -2264,7 +2448,6 @@ index 2f9d8ab..a9b4dcd 100644
 +    setTip($('thirdPartyCost'), data?.totalCalls > 0 ? [
 +      `总计 ${fmt(data.tokens.total)} tok · ${data.totalCalls} 次调用`,
 +      data.startMs && `起算：${fullWhen(data.startMs)}`,
-+      thirdScope === 'session' && data.subagentCalls > 0 && `其中子代理 ${data.subagentCalls} 次调用`,
 +      '金额按等价 API 费率估算，不代表实际账单。',
 +    ] : '');
 +    const note = models.length ? [
@@ -2276,7 +2459,7 @@ index 2f9d8ab..a9b4dcd 100644
    }
  
    function updateTabTooltips(winData) {
-@@ -315,10 +370,10 @@ function createWindowsPanel({
+@@ -315,10 +368,10 @@ function createWindowsPanel({
          const lines = [`起算：${fullWhen(w.startMs)}`];
          if (w.nextMs) lines.push(`下次重置：${fullWhen(w.nextMs)}`);
          lines.push(`${w.sessionCount || 0} 会话 · ${w.totalCalls || 0} 次`, usage);
@@ -2289,7 +2472,7 @@ index 2f9d8ab..a9b4dcd 100644
        }
      }
    }
-@@ -345,40 +400,9 @@ function createWindowsPanel({
+@@ -345,40 +398,9 @@ function createWindowsPanel({
      const cur = winData[activeWindow];
      if (!cur) return;
      set('winTotalCost', poolCostText(cur));
@@ -2332,7 +2515,7 @@ index 2f9d8ab..a9b4dcd 100644
  
      const note = cur.unpricedCalls > 0
        ? (cur.unrecognizedModels?.length
-@@ -389,7 +413,27 @@ function createWindowsPanel({
+@@ -389,7 +411,27 @@ function createWindowsPanel({
      $('winNote').hidden = !note;
    }
  
@@ -2360,13 +2543,12 @@ index 2f9d8ab..a9b4dcd 100644
      const dayEl = $('monthDay');
      if (!dayEl.options.length) {
        for (let d = 1; d <= 31; d++) dayEl.append(new Option(`${d} 日`, String(d)));
-@@ -432,7 +476,11 @@ function createWindowsPanel({
+@@ -432,7 +474,10 @@ function createWindowsPanel({
    }
  
    bindEvents();
 -  return { render };
-+  return { render(winData, thirdParty) {
-+    sessionThirdParty = thirdParty;
++  return { render(winData) {
 +    render(winData);
 +    renderThirdParty();
 +  } };
@@ -2374,7 +2556,6 @@ index 2f9d8ab..a9b4dcd 100644
  
  window.__agyWindowsUI = createWindowsPanel;
 diff --git agy-context-speed/test/metrics.test.mjs agy-context-speed/test/metrics.test.mjs
-index e0571e5..44a5d67 100644
 --- agy-context-speed/test/metrics.test.mjs
 +++ agy-context-speed/test/metrics.test.mjs
 @@ -90,7 +90,7 @@ test('discovers local sessions and never trusts a caller-provided file path', ()
@@ -2491,7 +2672,7 @@ index e0571e5..44a5d67 100644
    ]);
  });
  
-@@ -679,3 +685,112 @@ test('context composition splits real per-call growth by the logged text between
+@@ -679,3 +685,156 @@ test('context composition splits real per-call growth by the logged text between
    ]);
    assert.deepEqual(compacted.context.composition, { system: 1000, user: 50, reply: 50, tools: 150, notice: 0, earlier: 0 });
  });
@@ -2529,6 +2710,8 @@ index e0571e5..44a5d67 100644
 +  assert.equal(m.cost.tokens.input, planner.totals.input);
 +  assert.equal(m.cost.tokens.output, planner.totals.output);
 +  assert.equal(m.thirdParty.totalCalls, external.calls);
++  assert.deepEqual(m.performance.history.map(point => point.modelName), [planner.name, external.name]);
++  assert.deepEqual(m.performance.history.map(point => point.modelId), ['gemini-4-neon', 'gpt-6.2-sol']);
 +});
 +
 +test('keeps the subscription attribution when a newer native call has the same usage', () => {
@@ -2603,4 +2786,46 @@ index e0571e5..44a5d67 100644
 +  assert.equal(windows.fiveHour.totalCalls, 0);
 +  assert.equal(windows.thirdParty.week.totalCalls, 1);
 +  assert.equal(windows.thirdParty.month.totalCalls, 1);
++});
++
++test('reports exact streaming separately from a buffered tool tail', () => {
++  const calls = [
++    { input: 1000, output: 100, ttft: 2, stream: 1 },
++    { input: 2000, output: 400, ttft: 4, stream: 2 },
++    { input: 3000, output: 900, ttft: 44.9, stream: 0.1 },
++  ];
++  const steps = calls.map((call, i) => step(60 * i, {
++    source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: call.input, output_tokens: call.output,
++  }));
++  const { performance } = analyzeSteps(steps, { calls });
++  assert.equal(performance.mode, 'streaming');
++  assert.equal(performance.tps, 166.7);
++  assert.deepEqual(performance.history.map(point => point.tps), [100, 200]);
++  assert.equal(performance.lastTps, null);
++  assert.equal(performance.ttftMedianSeconds, 3);
++
++  const { performance: buffered } = analyzeSteps(steps.slice(-1), { calls: calls.slice(-1) });
++  assert.equal(buffered.mode, 'effective');
++  assert.equal(buffered.tps, 20);
++  assert.equal(buffered.durationSeconds, 45);
++});
++
++test('keeps spaced third-party labels and unpriced entries in external-only sessions', () => {
++  const snapshot = analyzeSteps([
++    step(0, {
++      source: 'MODEL', type: 'PLANNER_RESPONSE', model_display_name: 'Local Model 7B · local.example (High)',
++      input_tokens: 1000, cache_read_tokens: 100, output_tokens: 200,
++    }),
++    step(10, {
++      source: 'MODEL', type: 'PLANNER_RESPONSE', model_display_name: 'gpt-6.2-sol · api.openai.com (Low)',
++      input_tokens: 2000, cache_read_tokens: 100, output_tokens: 100,
++    }),
++  ], { calls: [{ input: 1000, cached: 100, output: 200, stream: 2 }, { input: 2000, cached: 100, output: 100, stream: 1 }] });
++  assert.equal(snapshot.cost.totalCalls, 0);
++  assert.equal(snapshot.thirdParty.totalCalls, 2);
++  assert.equal(snapshot.thirdParty.unpricedCalls, 1);
++  assert.deepEqual(snapshot.thirdParty.models.map(({ name, source, total }) => [name, source, total == null]), [
++    ['GPT-6.2 Sol', 'api.openai.com', false], ['Local Model 7B', 'local.example', true],
++  ]);
++  assert.equal(snapshot.performance.history[0].modelName, 'Local Model 7B');
 +});

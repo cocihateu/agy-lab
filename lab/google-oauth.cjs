@@ -1,4 +1,5 @@
 'use strict';
+const { proxyFetch } = require('./proxy-transport.cjs');
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -97,7 +98,7 @@ async function requireDesktopScope(token, fetchImpl, signal) {
 }
 
 async function exchangeGoogleRefreshToken(refreshToken, {
-  client = desktopClient, fetchImpl = fetch, signal, onRotation, savedProfile,
+  client = desktopClient, fetchImpl = proxyFetch, signal, onRotation, savedProfile,
 } = {}) {
   if (typeof refreshToken !== 'string' || !refreshToken) throw new Error('缺少 Refresh Token。');
   if (typeof client?.client_id !== 'string' || !client.client_id) {

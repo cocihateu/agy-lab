@@ -24,8 +24,8 @@ function writeError(response, status, message) {
 // The provider caches by prompt prefix and routes requests by this key. AGY's system prompt
 // and tools are largely the same across conversations and subagents, so one key per
 // connection and model lets a new conversation reuse the prefix an earlier one cached.
-function cacheKeyFor(connection) {
-  return `agy-lab-${digest(connection.id, connection.model)}`;
+function cacheKeyFor(connection, scopeId = connection.id) {
+  return `agy-lab-${digest(scopeId, connection.model)}`;
 }
 
 function addReportedUsage(result, usage) {
@@ -83,11 +83,11 @@ async function generateWithOfferedTools(generate, options, offered, forward, res
 // OpenAI Responses API limits the callable tools with `allowed_tools`; other providers are
 // told which tools are unavailable, and `offered` lets the route screen calls to them.
 // The subscription uses the local tool check during plan-mode workflows.
-async function cacheFor(connection, request, effort, stability, stabilityId, sessionId) {
-  const key = cacheKeyFor(connection);
+async function cacheFor(connection, request, effort, stability, cacheScope, stabilityId, sessionId) {
+  const key = cacheKeyFor(connection, cacheScope);
   // Some providers route a conversation's calls to one cache only by a session header
   // (`provider-wire.clientHeaders`); the prompt cache key alone lands them on random servers.
-  const session = sessionId ? `agy-lab-${digest(connection.id, connection.model, sessionId)}` : undefined;
+  const session = sessionId ? `agy-lab-${digest(cacheScope, connection.model, sessionId)}` : undefined;
   const plain = { request, cache: { key, session } };
   if (!stability) return plain;
   const serverLimitsTools = isOfficialOpenAI(connection) && usesResponses(connection, request, effort);
@@ -105,7 +105,10 @@ async function cacheFor(connection, request, effort, stability, stabilityId, ses
   };
 }
 
-function createNativeRoute({ listConnections, getConnection, generate, slotTable, signatures, stability, onCatalogueSkipped }) {
+function createNativeRoute({
+  listConnections, getConnection, generate, slotTable, signatures, stability,
+  onCatalogueSkipped, includeOrchestratorExec = false,
+}) {
   function matches(model) {
     // The host keeps its catalogue until restart. Removed Lab IDs still belong to this route.
     return typeof model === 'string' && model.startsWith(MODEL_PREFIX);
@@ -131,13 +134,15 @@ function createNativeRoute({ listConnections, getConnection, generate, slotTable
     const original = structuredClone(envelope.request || {});
     const sessionId = geminiRest ? cacheSessionId : original.sessionId;
     // CLI and desktop expose different tool sets even when they use the same connection.
-    const stabilityId = geminiRest ? `cli:${connection.id}` : connection.id;
+    // Hidden Orchestrator executor companions also get their own stability/cache scope.
+    const cacheScope = variant.orchestratorExec && includeOrchestratorExec ? `executor:${connection.id}` : connection.id;
+    const stabilityId = geminiRest ? `cli:${connection.id}` : cacheScope;
     let signatureContext, prepared;
     try {
       signatureContext = await signatures.track({
         connectionId: connection.id, sessionId: original.sessionId, cliReferences: geminiRest,
       }, original.contents);
-      prepared = await cacheFor(connection, original, variant.effort, stability, stabilityId, sessionId);
+      prepared = await cacheFor(connection, original, variant.effort, stability, cacheScope, stabilityId, sessionId);
     } catch (error) {
       const reason = error instanceof SyntaxError ? '状态文件不是有效的 JSON' : modelFailureMessage(error, connection.apiKey);
       writeError(response, 500, `无法读取本机模型状态：${reason}`);
@@ -202,7 +207,7 @@ function createNativeRoute({ listConnections, getConnection, generate, slotTable
   }
 
   function rewriteCatalogue(catalogue) {
-    const result = injectCatalogue(catalogue, listConnections(), slotTable);
+    const result = injectCatalogue(catalogue, listConnections(), slotTable, { includeOrchestratorExec });
     onCatalogueSkipped?.(result.skipped);
     return result.catalogue;
   }

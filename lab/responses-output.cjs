@@ -1,23 +1,29 @@
 'use strict';
 
 const { usageTracker } = require('./provider-usage.cjs');
+const { RESPONSE_SERVICE_TIERS } = require('./subscription-speed.cjs');
 
-const { responseFrames, responseChunk } = require('./provider-wire.cjs');
-const { withProviderDetails } = require('./model-provider-error.cjs');
+const { responseFrames, responseChunk, responseMetadataTracker } = require('./provider-wire.cjs');
+const { emptyModelOutputError, isTransientStreamProviderError, withProviderDetails } = require('./model-provider-error.cjs');
+const { responseOutputDiagnostics } = require('./responses-diagnostics.cjs');
+const { recoverTerminalFrame: canRecoverTerminal, subscriptionToolRecovery } = require('./responses-recovery.cjs');
 
 const SIGNATURE_PREFIX = 'agy-openai-reasoning-v1:';
+const MESSAGE_TEXT_FIELDS = new Map([['output_text', 'text'], ['refusal', 'refusal']]);
 const DELTA_TYPES = new Map([
   ['response.output_text.delta', 'output_text'],
   ['response.refusal.delta', 'refusal'],
   ['response.reasoning_summary_text.delta', 'summary_text'],
   ['response.reasoning_text.delta', 'reasoning_text'],
 ]);
+const MESSAGE_DONE_EVENTS = new Set([
+  'response.output_text.done', 'response.refusal.done', 'response.content_part.done', 'response.output_item.done',
+]);
 // Reports may be shared. Record protocol names only, never an arbitrary upstream string.
 const REPORTABLE_EVENTS = new Set([
   ...DELTA_TYPES.keys(), 'error', 'response.created', 'response.queued', 'response.in_progress',
   'response.completed', 'response.incomplete', 'response.failed',
-  'response.output_item.added', 'response.output_item.done', 'response.content_part.added',
-  'response.content_part.done', 'response.output_text.done', 'response.refusal.done',
+  'response.output_item.added', 'response.content_part.added', ...MESSAGE_DONE_EVENTS,
   'response.reasoning_summary_part.added', 'response.reasoning_summary_part.done',
   'response.reasoning_summary_text.done', 'response.reasoning_text.done',
   'response.function_call_arguments.delta', 'response.function_call_arguments.done',
@@ -82,31 +88,41 @@ function textPart(kind, text) {
   return kind === 'summary_text' || kind === 'reasoning_text' ? { text, thought: true } : { text };
 }
 
+function isVisibleText(part) {
+  return !part.thought && Boolean(part.text.trim());
+}
+
 function partKey(kind, outputIndex, partIndex) {
-  // Compatible providers sometimes omit both indices from deltas.
+  // Compatible providers sometimes omit both indices.
   if (!Number.isInteger(outputIndex) || !Number.isInteger(partIndex)) return kind;
   return `${outputIndex}:${partIndex}:${kind}`;
 }
 
 // A complete JSON response has no deltas. Some streams also send text only in the final
 // snapshot. Keep these chunks separate from tool calls so tool screening can forward the text.
-function snapshotText(output, streamed, openai) {
+function snapshotText(output, streamed, streamedBlank, openai) {
   const parts = [];
   for (const [outputIndex, item] of output.entries()) {
-    const wasStreamed = (kind, index) => streamed.has(kind) || streamed.has(partKey(kind, outputIndex, index));
+    const add = (kind, index, text) => {
+      const key = partKey(kind, outputIndex, index);
+      if (streamed.has(kind) || streamed.has(key)) return;
+      const part = textPart(kind, text);
+      const prefix = streamedBlank.get(key) ?? streamedBlank.get(kind);
+      if (prefix && !part.text.trim()) return;
+      part.text = stripBlankPrefix(part.text, prefix);
+      parts.push(part);
+    };
     if (item.type === 'message') {
       for (const [index, part] of (item.content || []).entries()) {
-        if (wasStreamed(part.type, index)) continue;
-        if (part.type === 'output_text') parts.push(textPart(part.type, part.text));
-        if (part.type === 'refusal') parts.push(textPart(part.type, part.refusal));
+        const field = MESSAGE_TEXT_FIELDS.get(part.type);
+        if (field) add(part.type, index, part[field]);
       }
     } else if (item.type === 'reasoning') {
       const summary = item.summary || [];
       const content = summary.length || openai ? summary : item.content || [];
       for (const [index, part] of content.entries()) {
-        if (wasStreamed(part.type, index)) continue;
         if (part.type === 'summary_text' || (!openai && part.type === 'reasoning_text')) {
-          parts.push(textPart(part.type, part.text));
+          add(part.type, index, part.text);
         }
       }
     }
@@ -114,7 +130,64 @@ function snapshotText(output, streamed, openai) {
   return parts;
 }
 
-async function emitCompleted(response, onChunk, { openai, isSiwc }, streamed, usage) {
+function stripBlankPrefix(text, prefix) {
+  return prefix && text.startsWith(prefix) ? text.slice(prefix.length) : text;
+}
+
+function recordDoneText(type, event, done) {
+  const rawItemId = event.item_id ?? event.item?.id;
+  const itemId = typeof rawItemId === 'string' ? rawItemId : undefined;
+  const add = (kind, rawIndex, text) => {
+    if (typeof text !== 'string' || !text.trim()) return;
+    const index = Number.isInteger(rawIndex) ? rawIndex : undefined;
+    const outputIndex = Number.isInteger(event.output_index) ? event.output_index : undefined;
+    const key = outputIndex !== undefined && index !== undefined ? partKey(kind, outputIndex, index)
+      : itemId ? JSON.stringify([itemId, index, kind]) : kind;
+    done.set(key, { kind, outputIndex, index, itemId: itemId ?? done.get(key)?.itemId, text });
+  };
+  const addPart = (part, index) => {
+    const field = MESSAGE_TEXT_FIELDS.get(part?.type);
+    if (field) add(part.type, index, part[field]);
+  };
+  switch (type) {
+    case 'response.output_text.done':
+      add('output_text', event.content_index, event.text);
+      break;
+    case 'response.refusal.done':
+      add('refusal', event.content_index, event.refusal);
+      break;
+    case 'response.content_part.done':
+      addPart(event.part, event.content_index);
+      break;
+    case 'response.output_item.done':
+      if (event.item?.type === 'message' && Array.isArray(event.item.content)) event.item.content.forEach(addPart);
+      break;
+  }
+}
+
+function recoverDoneText(done, streamedBlank) {
+  const parts = [...done.values()];
+  const indexed = parts.filter(part => part.outputIndex !== undefined && part.index !== undefined);
+  indexed.sort((a, b) => a.outputIndex - b.outputIndex || a.index - b.index);
+  const recovered = [...indexed];
+  for (const part of parts) {
+    if (part.outputIndex !== undefined && part.index !== undefined) continue;
+    const { kind, itemId, index, text } = part;
+    // Only collapse identifiable representations when they refer to the same part.
+    const duplicates = other => other.kind === kind && other.itemId === itemId &&
+      (index === undefined ? other.text === text : other.index === index);
+    if (!itemId && parts.some(other => other.kind === kind &&
+      (other.itemId || (other.outputIndex !== undefined && other.index !== undefined)))) continue;
+    if (itemId && (indexed.some(duplicates) || (index === undefined &&
+      parts.some(other => other.index !== undefined && duplicates(other))))) continue;
+    recovered.push(part);
+  }
+  return recovered.map(({ kind, outputIndex, index, text }) => ({
+    text: stripBlankPrefix(text, streamedBlank.get(partKey(kind, outputIndex, index)) ?? streamedBlank.get(kind)),
+  }));
+}
+
+async function emitCompleted(response, onChunk, { openai }, { streamed, streamedBlank, done, hasText, usage }) {
   let parts = [];
   let reason;
   if (response.status === 'completed') {
@@ -128,12 +201,18 @@ async function emitCompleted(response, onChunk, { openai, isSiwc }, streamed, us
     const status = ['queued', 'in_progress', 'incomplete', 'cancelled'].includes(response.status) ? response.status : 'unknown';
     throw new Error(`The model response did not complete: ${status}`);
   }
-  const text = snapshotText(response.output || [], streamed, openai);
+  let text = snapshotText(response.output || [], streamed, streamedBlank, openai);
+  // A done frame is recovery data for an otherwise empty successful result, not an additional reply.
+  if (reason === 'STOP' && !parts.length && !hasText && !text.some(isVisibleText)) {
+    const recovered = recoverDoneText(done, streamedBlank);
+    if (!recovered.length) throw emptyModelOutputError();
+    text = [...text.filter(part => part.thought), ...recovered];
+  }
   if (text.length) await onChunk(responseChunk(text));
   await onChunk(responseChunk(parts, reason));
   if (usage) await onChunk({ usageMetadata: usage.metadata });
   const outcome = { cacheWriteTokens: usage?.cacheWriteTokens };
-  if (isSiwc && ['auto', 'default', 'flex', 'scale', 'fast', 'priority', 'ultrafast'].includes(response.service_tier)) {
+  if (RESPONSE_SERVICE_TIERS.has(response.service_tier)) {
     outcome.serviceTier = response.service_tier;
   }
   return outcome;
@@ -149,26 +228,114 @@ function parseFrame({ data, format }) {
   throw new Error(format === 'JSON' ? 'The model provider returned invalid JSON' : 'The model provider returned invalid stream data');
 }
 
-async function emitDelta(type, event, onChunk, openai, streamed) {
+function isOutputMilestone(type, event) {
+  switch (type) {
+    case 'response.output_item.added':
+    case 'response.output_item.done':
+      return ['reasoning', 'message', 'function_call'].includes(event.item?.type);
+    case 'response.content_part.added':
+    case 'response.content_part.done':
+      return MESSAGE_TEXT_FIELDS.has(event.part?.type);
+    case 'response.reasoning_summary_part.added':
+    case 'response.reasoning_summary_part.done':
+      return event.part?.type === 'summary_text';
+    case 'response.output_text.done':
+    case 'response.reasoning_summary_text.done':
+    case 'response.reasoning_text.done':
+      return typeof event.text === 'string' && event.text.length > 0;
+    case 'response.refusal.done':
+      return typeof event.refusal === 'string' && event.refusal.length > 0;
+    case 'response.function_call_arguments.done':
+      return typeof event.arguments === 'string' && event.arguments.length > 0;
+    default:
+      return false;
+  }
+}
+
+function responseProgressTracker() {
+  const milestones = new Set();
+  let lastDelta = -1;
+  return (type, event) => {
+    if (DELTA_TYPES.has(type) || type === 'response.function_call_arguments.delta') {
+      if (typeof event.delta !== 'string' || !event.delta.length) return false;
+      // Equal strings (including whitespace) can be distinct tokens. Only a
+      // provider sequence number can identify a replayed delta.
+      if (!Number.isSafeInteger(event.sequence_number)) return true;
+      if (event.sequence_number <= lastDelta) return false;
+      lastDelta = event.sequence_number;
+      return true;
+    }
+    if (!isOutputMilestone(type, event)) return false;
+    const itemId = event.item_id ?? event.item?.id;
+    const item = Number.isSafeInteger(event.output_index) ? event.output_index : itemId;
+    const part = event.content_index ?? event.summary_index;
+    if (item != null && typeof item !== 'string' && !Number.isSafeInteger(item)) return false;
+    if (part != null && !Number.isSafeInteger(part)) return false;
+    const key = JSON.stringify([type, item, part]);
+    if (milestones.has(key)) return false;
+    milestones.add(key);
+    return true;
+  };
+}
+
+function emitPhase(type, event, onPhase) {
+  if (!onPhase) return;
+  if (type === 'response.output_item.added') {
+    const item = event.item;
+    if (item?.type === 'reasoning') onPhase({ phase: 'thinking' });
+    else if (item?.type === 'function_call') onPhase({ phase: 'tool-args', toolName: item.name });
+    else if (item?.type === 'message') onPhase({ phase: 'streaming' });
+    return;
+  }
+  if (type === 'response.function_call_arguments.delta') onPhase({ phase: 'tool-args' });
+  else if (type === 'response.reasoning_summary_part.added') onPhase({ phase: 'thinking' });
+  else if (DELTA_TYPES.has(type)) {
+    const part = DELTA_TYPES.get(type);
+    onPhase({ phase: part === 'summary_text' || part === 'reasoning_text' ? 'thinking' : 'streaming' });
+  }
+}
+
+async function emitDelta(type, event, onChunk, openai, streamed, streamedBlank) {
   const kind = DELTA_TYPES.get(type);
   if (!kind || (openai && kind === 'reasoning_text')) return;
   const part = textPart(kind, event.delta);
   const index = kind === 'summary_text' ? event.summary_index : event.content_index;
-  if (part.text) streamed.add(partKey(kind, event.output_index, index));
+  const visible = isVisibleText(part);
+  const key = partKey(kind, event.output_index, index);
+  if (part.thought ? part.text : visible) {
+    streamed.add(key);
+    streamedBlank.delete(key);
+  } else if (!part.thought && part.text && !streamed.has(key)) {
+    streamedBlank.set(key, (streamedBlank.get(key) || '') + part.text);
+  }
   await onChunk(responseChunk([part]));
+  return visible;
 }
 
 async function readResponses(response, onChunk, options) {
-  const { openai, formatError, apiKey, signal } = options;
+  const { openai, formatError, apiKey, signal, fallbackModel, subscription } = options;
+  const tools = subscription ? subscriptionToolRecovery(options.callableTools) : undefined;
+  const frameOptions = {
+    signal, providerIdle: options.providerIdle,
+    recoverTerminalFrame: subscription ? (frame, error) => canRecoverTerminal(frame, error, options.callableTools) : undefined,
+  };
   const streamed = new Set();
+  const streamedBlank = new Map();
+  const done = new Map();
+  const outputDiagnostics = responseOutputDiagnostics();
   const observeUsage = usageTracker(options.onUsage);
+  const hasResponseProgress = responseProgressTracker();
+  const meta = responseMetadataTracker(fallbackModel);
+  const emit = chunk => onChunk(meta.attach(chunk));
   let format;
   let lastEvent = 'none';
   let end = 'EOF';
   let usage;
   let problem;
+  let completedOutput;
+  let hasText = false;
   try {
-    for await (const frame of responseFrames(response)) {
+    for await (const frame of responseFrames(response, frameOptions)) {
       format = frame.format;
       if (format === 'SSE' && frame.data === '[DONE]') {
         end = '[DONE]';
@@ -178,35 +345,61 @@ async function readResponses(response, onChunk, options) {
       const event = parseFrame(frame);
       const type = event.type ?? frame.event ?? (event.error ? 'error' : undefined);
       const snapshot = event.response ?? event;
-      usage = observeUsage(snapshot.usage) ?? usage;
+      if (format === 'JSON' || event.response || type === 'response.completed' || type === 'response.incomplete') {
+        meta.observe(snapshot);
+      }
+      const report = observeUsage(snapshot.usage);
+      usage = report ?? usage;
+      if (hasResponseProgress(type, event) || report?.advanced) options.providerIdle?.progress();
       if (format === 'SSE') lastEvent = REPORTABLE_EVENTS.has(type) ? type : 'unknown';
       if (snapshot.error || event.error || type === 'response.failed' || type === 'error' ||
           (format === 'JSON' && snapshot.status === 'failed')) {
         end = 'provider_error';
         problem = event;
-        throw formatError ? formatError(event.error ? event : snapshot, response.status)
+        const error = formatError ? formatError(event.error ? event : snapshot, response.status)
           : new Error('The model provider reported a response error');
+        if (format === 'SSE' && isTransientStreamProviderError(event)) error.transientStream = true;
+        throw error;
       }
       if (format === 'JSON' || type === 'response.completed' || type === 'response.incomplete') {
         if ((format === 'JSON' || snapshot.output != null) && !Array.isArray(snapshot.output)) {
           throw new Error('The model provider returned a response without a valid output list');
         }
         // A valid terminal snapshot is authoritative even if the transport stays open or drops next.
-        return await emitCompleted(snapshot, onChunk, options, streamed, usage);
+        const recovered = type === 'response.completed' && tools?.recover(snapshot, event);
+        const terminal = recovered ? { ...snapshot, output: recovered } : snapshot;
+        completedOutput = terminal.output;
+        const outcome = await emitCompleted(terminal, emit, options, { streamed, streamedBlank, done, hasText, usage });
+        if (recovered) outcome.recoveredToolCalls = recovered.filter(item => item.type === 'function_call').length;
+        if (frame.recoveredTerminal) outcome.recoveredTerminal = true;
+        return outcome;
       }
-      await emitDelta(type, event, onChunk, openai, streamed);
+      tools?.observe(type, event);
+      outputDiagnostics.observe(type, event);
+      emitPhase(type, event, options.onPhase);
+      if (!hasText && MESSAGE_DONE_EVENTS.has(type)) recordDoneText(type, event, done);
+      if (await emitDelta(type, event, emit, openai, streamed, streamedBlank) && !hasText) {
+        hasText = true;
+        done.clear();
+      }
       end = 'read_error';
     }
     format ??= 'SSE';
     if (end !== '[DONE]') end = 'EOF';
-    throw new Error('The model stream ended before a finish event');
+    const error = new Error('The model stream ended before a finish event');
+    if (end === 'EOF') error.transientStream = true;
+    throw error;
   } catch (error) {
     if (signal?.aborted || !format) throw error;
     const details = [`format=${format}`];
     if (format === 'SSE') details.push(`last_event=${lastEvent}`);
-    details.push(`end=${end}`);
+    if (error.code === 'MODEL_OUTPUT_EMPTY') {
+      details.push('end=empty_output', outputDiagnostics.describe(completedOutput, usage?.counts));
+    } else {
+      details.push(`end=${end}`);
+    }
     throw withProviderDetails(error, response, problem, apiKey, details);
   }
 }
 
-module.exports = { readResponses, signatureFrom };
+module.exports = { readResponses, signatureFor, signatureFrom };

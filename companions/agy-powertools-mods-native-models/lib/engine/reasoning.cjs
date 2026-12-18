@@ -26,11 +26,27 @@ const VENDOR_EFFORTS = [
   [/^gemini-2\.5-pro/, STANDARD],
 ];
 
+function normalizedModelName(model) {
+  return typeof model === 'string' ? model.toLowerCase().split('/').pop() : '';
+}
+
+function isOpenAIModel(model) {
+  return /^(?:gpt-[456]|o[134]|chatgpt-|codex-)/.test(normalizedModelName(model));
+}
+
+function isClaudeModel(model) {
+  return /^claude(?:[-.]|$)/.test(normalizedModelName(model));
+}
+
 // The standard OpenAI model list does not include reasoning capabilities, so levels are
 // recognised by model name. Aggregators prefix the vendor (`zai/glm-5.3`) and vary the case.
 function knownEfforts(model) {
-  const name = model.toLowerCase().split('/').pop();
+  const name = normalizedModelName(model);
   switch (name.replace(/-\d{4}-\d{2}-\d{2}$/, '')) {
+    case 'gpt-6.3':
+    case 'gpt-6.3-astra':
+    case 'gpt-6.3-sol':
+    case 'gpt-6.3-codex':
     case 'gpt-6.2-astra':
     case 'gpt-6.2-sol':
     case 'gpt-6.1-sol':
@@ -67,8 +83,7 @@ function isOfficialOpenAI(connection) {
   return new URL(connection.baseUrl).origin === OPENAI_ORIGIN;
 }
 
-// The subscription only speaks Responses and the official API picks its format per request,
-// so only other compatible providers let the user choose.
+// The official API picks its format per request, so only other compatible providers let the user choose.
 function wireApiChoosable(connection) {
   return !isOfficialOpenAI(connection);
 }
@@ -79,4 +94,4 @@ function usesResponses(connection, request, effort) {
     (effort !== undefined || request.tools?.length > 0);
 }
 
-module.exports = { effortsFor, usesResponses, isOfficialOpenAI, wireApiChoosable };
+module.exports = { effortsFor, usesResponses, isOfficialOpenAI, wireApiChoosable, isOpenAIModel, isClaudeModel };

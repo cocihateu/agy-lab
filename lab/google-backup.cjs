@@ -1,4 +1,5 @@
 'use strict';
+const { proxyFetch } = require('./proxy-transport.cjs');
 
 const { recordsOf, fields, preview } = require('./google-import.cjs');
 const { AICODE_SCOPE, clientId, exchangeGoogleRefreshToken } = require('./google-oauth.cjs');
@@ -51,7 +52,7 @@ function profileFromInfo(accessToken, refreshToken, idToken, info) {
 
 const ACCESS_REJECTED = 'GOOGLE_ACCESS_REJECTED';
 
-async function verifyAccessToken({ accessToken, refreshToken, email, idToken }, { fetchImpl = fetch, signal } = {}) {
+async function verifyAccessToken({ accessToken, refreshToken, email, idToken }, { fetchImpl = proxyFetch, signal } = {}) {
   let info;
   try {
     const response = await fetchImpl('https://oauth2.googleapis.com/tokeninfo', {

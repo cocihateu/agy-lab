@@ -168,3 +168,163 @@ for(const wireApi of ['responses','chat']){
   });
  }
 }
+
+
+test('companion Anthropic Messages streams thinking, text, tool call and split usage',async t=>{
+ const received=[];
+ const baseUrl=await server(t,async(req,res)=>{
+  assert.equal(req.url,'/v1/messages');
+  assert.equal(req.headers['anthropic-version'],'2023-06-01');
+  assert.equal(req.headers['x-api-key'],'anth-key');
+  const body=await json(req);received.push(body);
+  if(received.length===1){
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   const events=[
+    {type:'message_start',message:{usage:{input_tokens:12,cache_read_input_tokens:34,cache_creation_input_tokens:5}}},
+    {type:'content_block_start',index:0,content_block:{type:'thinking',thinking:''}},
+    {type:'content_block_delta',index:0,delta:{type:'thinking_delta',thinking:'thought step'}},
+    {type:'content_block_delta',index:0,delta:{type:'signature_delta',signature:'sig-1'}},
+    {type:'content_block_stop',index:0},
+    {type:'content_block_start',index:1,content_block:{type:'text',text:''}},
+    {type:'content_block_delta',index:1,delta:{type:'text_delta',text:'answer text'}},
+    {type:'content_block_stop',index:1},
+    {type:'content_block_start',index:2,content_block:{type:'tool_use',id:'toolu_1',name:'read_sample',input:{}}},
+    {type:'content_block_delta',index:2,delta:{type:'input_json_delta',partial_json:'{"path":"a.txt"}'}},
+    {type:'content_block_stop',index:2},
+    {type:'message_delta',delta:{stop_reason:'tool_use'},usage:{output_tokens:40,output_tokens_details:{thinking_tokens:10}}},
+    {type:'message_stop'},
+   ];
+   res.end(events.map(e=>`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
+   return;
+  }
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  res.end([
+   `event: message_start\ndata: ${JSON.stringify({type:'message_start',message:{usage:{input_tokens:20,output_tokens:1}}})}\n\n`,
+   `event: content_block_start\ndata: ${JSON.stringify({type:'content_block_start',index:0,content_block:{type:'text',text:''}})}\n\n`,
+   `event: content_block_delta\ndata: ${JSON.stringify({type:'content_block_delta',index:0,delta:{type:'text_delta',text:'done'}})}\n\n`,
+   `event: content_block_stop\ndata: ${JSON.stringify({type:'content_block_stop',index:0})}\n\n`,
+   `event: message_delta\ndata: ${JSON.stringify({type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:5}})}\n\n`,
+   `event: message_stop\ndata: ${JSON.stringify({type:'message_stop'})}\n\n`,
+  ].join(''));
+ });
+ const chunks=[];let lastUsage;
+ await generate({
+  connection:{baseUrl,model:'claude-opus-5-5',wireApi:'anthropic',apiKey:'anth-key'},
+  request:{
+   systemInstruction:{parts:[{text:'sys'}]},
+   contents:[{role:'user',parts:[{text:'hello'}]}],
+   tools:[{functionDeclarations:[{name:'read_sample',parameters:{type:'object'}}]}],
+  },
+  reasoningEffort:'high',
+  signal:AbortSignal.timeout(5000),
+  onUsage:u=>{lastUsage=u;},
+  onChunk:c=>chunks.push(c),
+ });
+ assert.equal(received[0].system,'sys');
+ assert.equal(received[0].output_config.effort,'high');
+ assert.deepEqual(received[0].tools[0].input_schema,{type:'object',properties:{}});
+ const parts=chunks.flatMap(c=>(c.candidates||[]).flatMap(cand=>cand.content?.parts||[]));
+ assert.ok(parts.some(p=>p.thought&&p.text==='thought step'));
+ assert.ok(parts.some(p=>p.text==='answer text'));
+ const call=parts.find(p=>p.functionCall);
+ assert.equal(call.functionCall.name,'read_sample');
+ assert.deepEqual(call.functionCall.args,{path:'a.txt'});
+ assert.match(Buffer.from(call.thoughtSignature,'base64').toString('utf8'),/^agy-anthropic-thinking-v1:/);
+ assert.equal(lastUsage.promptTokenCount,51);
+ assert.equal(lastUsage.cachedContentTokenCount,34);
+ assert.equal(lastUsage.thoughtsTokenCount,10);
+});
+
+test('companion seals unsigned Gemini tool turns only for Anthropic Gemini models',()=>{
+ const {sealUnsignedGeminiToolTurns,requestFor}=require('../lib/engine/anthropic.cjs');
+ const unsigned=[
+  {role:'user',content:[{type:'text',text:'start'}]},
+  {role:'assistant',content:[{type:'tool_use',id:'t1',name:'read',input:{}}]},
+  {role:'user',content:[{type:'tool_result',tool_use_id:'t1',content:'ok'}]},
+ ];
+ const sealed=sealUnsignedGeminiToolTurns(unsigned);
+ assert.equal(sealed.length,5);
+ assert.equal(sealed[2].role,'user');
+ assert.equal(sealed[3].role,'assistant');
+ assert.equal(sealed[4].role,'user');
+ const req={contents:[
+  {role:'user',parts:[{text:'hi'}]},
+  {role:'model',parts:[{functionCall:{id:'t1',name:'read',args:{}}}]},
+  {role:'user',parts:[{functionResponse:{id:'t1',name:'read',response:{ok:true}}}]},
+ ]};
+ const geminiPayload=requestFor({baseUrl:'https://api.anthropic.com',model:'gemini-3-pro',wireApi:'anthropic'},req,'high');
+ assert.equal(geminiPayload.messages.length,5);
+ const claudePayload=requestFor({baseUrl:'https://api.anthropic.com',model:'claude-opus-5-5',wireApi:'anthropic'},req,'high');
+ assert.equal(claudePayload.messages.length,3);
+});
+
+test('companion includeOrchestratorExec emits hidden agy-ext--exec slots with planner windows and resolves base/ctx IDs',t=>{
+ const {injectCatalogue,resolveVariant,ORCHESTRATOR_EXEC_PREFIX}=require('../lib/engine/native-models.cjs');
+ const {SlotTable}=require('../lib/engine/native-model-slots.cjs');
+ const slots=new SlotTable();
+ const connections=[{id:'abcdef12345678',baseUrl:'http://127.0.0.1:3434/v1',model:'gpt-5.4',label:'GPT 5.4',contextTokens:512000}];
+ const baseCatalogue={
+  models:{
+   'gemini-plan':{model:'MODEL_PLACEHOLDER_M532',maxTokens:1048576,maxOutputTokens:65536},
+  },
+  agentModelSorts:[{groups:[{modelIds:['gemini-plan']}]}],
+ };
+ const withExec=injectCatalogue(baseCatalogue,connections,slots,{includeOrchestratorExec:true});
+ const regularId=[...withExec.variants.keys()].find(id=>id.startsWith('agy-ext-')&&!id.startsWith(ORCHESTRATOR_EXEC_PREFIX));
+ assert.ok(regularId);
+ const execIds=[...withExec.variants.keys()].filter(id=>id.startsWith(ORCHESTRATOR_EXEC_PREFIX));
+ assert.ok(execIds.length>=2);
+ // Base exec slot + alternate planner-context window both exist and are hidden from the first sort group.
+ const baseExec=execIds.find(id=>!/--ctx\d+$/.test(id));
+ const altExec=execIds.find(id=>/--ctx\d+$/.test(id));
+ assert.ok(baseExec&&altExec);
+ assert.equal(withExec.catalogue.models[baseExec].tagDescription.startsWith('agy-lab:planner:'),true);
+ const allGroups=withExec.catalogue.agentModelSorts[0].groups;
+ assert.equal(allGroups[0].modelIds.includes(regularId),true);
+ for(const execId of execIds)assert.equal(allGroups[0].modelIds.includes(execId),false);
+ assert.equal(allGroups.at(-1).modelIds.includes(baseExec),true);
+
+ const resolvedBase=resolveVariant(baseExec,connections);
+ assert.equal(resolvedBase.orchestratorExec,true);
+ assert.equal(resolvedBase.contextTokens,512000);
+ const resolvedAlt=resolveVariant(altExec,connections);
+ assert.equal(resolvedAlt.orchestratorExec,true);
+ assert.equal(resolvedAlt.contextTokens,983040);
+});
+
+test('companion unoffered-tools carries forward Anthropic thinking signature and native-signatures replays omitted secondary call signature',t=>{
+ const {signatureFor,signatureFrom}=require('../lib/engine/anthropic.cjs');
+ const {screenReply}=require('../lib/engine/unoffered-tools.cjs');
+ const {PLACEHOLDER_SIGNATURE,SignatureStore}=require('../lib/engine/native-signatures.cjs');
+ const sig=signatureFor([{type:'thinking',thinking:'plan',signature:'anth-sig'},{type:'redacted_thinking',data:'red-1'}],'dropped-call');
+ const reply=screenReply(new Set(['keep_tool']));
+ const chunk={candidates:[{content:{parts:[
+  {functionCall:{id:'dropped-call',name:'drop_tool',args:{}},thoughtSignature:sig},
+  {functionCall:{id:'keep-call',name:'keep_tool',args:{}},thoughtSignature:signatureFor([],'keep-call')},
+ ]}}]};
+ const screened=reply.screen(chunk);
+ assert.equal(screened.candidates[0].content.parts.length,1);
+ const keptSig=screened.candidates[0].content.parts[0].thoughtSignature;
+ assert.ok(keptSig);
+ const parsed=signatureFrom(keptSig);
+ assert.equal(parsed.callId,'keep-call');
+ assert.equal(parsed.blocks.length,2);
+
+ const sigFile=path.join(temp(t),'signatures.json');
+ const user={role:'user',parts:[{text:'hi'}]};
+ const scope={connectionId:'conn1',sessionId:'sess1'};
+ const parts=[
+  {functionCall:{id:'call-a',name:'read',args:{index:1}},thoughtSignature:'sig-a'},
+  {functionCall:{id:'call-b',name:'read',args:{index:2}},thoughtSignature:'sig-b'},
+ ];
+ new SignatureStore(sigFile).track(scope,[user]).conceal(parts);
+ assert.equal(parts[0].thoughtSignature,PLACEHOLDER_SIGNATURE);
+ assert.equal(parts[1].thoughtSignature,PLACEHOLDER_SIGNATURE);
+
+ const hostParts=structuredClone(parts);
+ delete hostParts[1].thoughtSignature;
+ const history=[user,{role:'model',parts:hostParts}];
+ new SignatureStore(sigFile).track(scope,history);
+ assert.equal(hostParts[0].thoughtSignature,'sig-a');
+ assert.equal(hostParts[1].thoughtSignature,'sig-b');
+});

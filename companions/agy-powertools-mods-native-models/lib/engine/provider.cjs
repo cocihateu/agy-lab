@@ -7,13 +7,93 @@ const { usesResponses, isOfficialOpenAI } = require('./reasoning.cjs');
 const { normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, httpError, postStream, clientHeaders, isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('./provider-wire.cjs');
 const { consumeProviderStream, withProviderDetails } = require('./model-provider-error.cjs');
 const { generateResponses } = require('./responses.cjs');
+const { generateAnthropic } = require('./anthropic.cjs');
+const { PLACEHOLDER_SIGNATURE } = require('./native-signatures.cjs');
 const { usageTracker } = require('./provider-usage.cjs');
+
+const CHAT_SIGNATURE_PREFIX = 'agy-chat-thought-signature-v1:';
+
+function chatSignatureFor({ thoughtSignature, extraThoughtSignature } = {}) {
+  const payload = {};
+  if (typeof thoughtSignature === 'string' && thoughtSignature) payload.thoughtSignature = thoughtSignature;
+  if (typeof extraThoughtSignature === 'string' && extraThoughtSignature) payload.extraThoughtSignature = extraThoughtSignature;
+  if (!payload.thoughtSignature && !payload.extraThoughtSignature) return undefined;
+  return Buffer.from(CHAT_SIGNATURE_PREFIX + JSON.stringify(payload)).toString('base64');
+}
+
+function chatSignatureFrom(signature) {
+  if (!signature || typeof signature !== 'string') return undefined;
+  let decoded;
+  try {
+    decoded = Buffer.from(signature, 'base64').toString('utf8');
+  } catch {
+    return undefined;
+  }
+  if (!decoded.startsWith(CHAT_SIGNATURE_PREFIX)) return undefined;
+  let parsed;
+  try {
+    parsed = JSON.parse(decoded.slice(CHAT_SIGNATURE_PREFIX.length));
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const thoughtSignature = typeof parsed.thoughtSignature === 'string' && parsed.thoughtSignature ? parsed.thoughtSignature : undefined;
+  const extraThoughtSignature = typeof parsed.extraThoughtSignature === 'string' && parsed.extraThoughtSignature ? parsed.extraThoughtSignature : undefined;
+  if (!thoughtSignature && !extraThoughtSignature) return undefined;
+  return { thoughtSignature, extraThoughtSignature };
+}
+
+function isChatGeminiThinkingModel(model) {
+  return typeof model === 'string' && /(?:^|[/:-])gemini-(?:2\.5|[3-9]|\d{2,})(?:[.-]|$)/i.test(model);
+}
+
+function callChatSignatures(request) {
+  const signatures = new Map();
+  let callNumber = 0;
+  let usesTopLevel = false;
+  for (const content of request.contents || []) {
+    if (content.role !== 'model') continue;
+    for (const part of content.parts || []) {
+      if (!part.functionCall) continue;
+      const callId = part.functionCall.id || `call_history_${++callNumber}`;
+      const sig = chatSignatureFrom(part.thoughtSignature);
+      if (sig) {
+        signatures.set(callId, sig);
+        if (sig.thoughtSignature) usesTopLevel = true;
+      }
+    }
+  }
+  return { signatures, usesTopLevel };
+}
 
 // `cache.systemUpdate` states, after the history, what changed in the stable system prompt
 // and tool list; a user message is the one role every provider accepts there.
 function requestFor(connection, request, reasoningEffort, cache = {}) {
   if (!connection?.model || typeof connection.model !== 'string') throw new Error('A model name is required');
   const messages = messagesFor(request, cache.historyUpdates);
+  const { signatures, usesTopLevel } = callChatSignatures(request);
+  const geminiThinking = isChatGeminiThinkingModel(connection.model);
+  for (const message of messages) {
+    if (message.role !== 'assistant' || !Array.isArray(message.tool_calls) || !message.tool_calls.length) continue;
+    let hasCaptured = false;
+    for (const call of message.tool_calls) {
+      const sig = signatures.get(call.id);
+      if (!sig) continue;
+      hasCaptured = true;
+      if (sig.thoughtSignature) call.thought_signature = sig.thoughtSignature;
+      if (sig.extraThoughtSignature) {
+        call.extra_content = { ...call.extra_content, google: { ...call.extra_content?.google, thought_signature: sig.extraThoughtSignature } };
+      }
+    }
+    if (!hasCaptured && geminiThinking) {
+      const first = message.tool_calls[0];
+      if (usesTopLevel) {
+        first.thought_signature = Buffer.from(PLACEHOLDER_SIGNATURE).toString('base64');
+      } else {
+        first.extra_content = { ...first.extra_content, google: { ...first.extra_content?.google, thought_signature: PLACEHOLDER_SIGNATURE } };
+      }
+    }
+  }
   if (cache.systemUpdate) messages.push({ role: 'user', content: cache.systemUpdate });
   // Without `include_usage` most providers stream no token counts at all.
   const payload = {
@@ -74,12 +154,18 @@ function toolParts(calls) {
     if (!args || Array.isArray(args) || typeof args !== 'object') {
       throw new Error(`The model returned non-object arguments for tool ${call.name}`);
     }
-    return { functionCall: { id: call.id || `call_${randomUUID()}`, name: call.name, args } };
+    const part = { functionCall: { id: call.id || `call_${randomUUID()}`, name: call.name, args } };
+    const sig = chatSignatureFor(call);
+    if (sig) part.thoughtSignature = sig;
+    return part;
   });
 }
 
 async function generate(options) {
   const { connection, request, signal, onChunk, onPost, onUsage, reasoningEffort, cache } = options;
+  if (connection?.wireApi === 'anthropic') {
+    return generateAnthropic(options);
+  }
   if (usesResponses(connection, request, reasoningEffort)) {
     return generateResponses(options);
   }
@@ -149,10 +235,17 @@ async function readCompletions(response, onChunk, onUsage, apiKey) {
         if (!Number.isInteger(fragment.index) || fragment.index < 0) {
           throw new Error('The model returned a tool call without an index');
         }
-        const call = calls.get(fragment.index) || { id: '', name: '', arguments: '' };
+        const call = calls.get(fragment.index) || { id: '', name: '', arguments: '', thoughtSignature: '', extraThoughtSignature: '' };
         if (fragment.id) call.id += fragment.id;
         if (fragment.function?.name) call.name += fragment.function.name;
         if (fragment.function?.arguments) call.arguments += fragment.function.arguments;
+        if (!call.thoughtSignature && typeof fragment.thought_signature === 'string' && fragment.thought_signature) {
+          call.thoughtSignature = fragment.thought_signature;
+        }
+        const extraSig = fragment.extra_content?.google?.thought_signature;
+        if (!call.extraThoughtSignature && typeof extraSig === 'string' && extraSig) {
+          call.extraThoughtSignature = extraSig;
+        }
         calls.set(fragment.index, call);
       }
       if (choice.finish_reason) {
@@ -172,4 +265,4 @@ async function readCompletions(response, onChunk, onUsage, apiKey) {
   return {};
 }
 
-module.exports = { generate, normalizeBaseUrl, requestFor };
+module.exports = { chatSignatureFor, chatSignatureFrom, generate, normalizeBaseUrl, requestFor };

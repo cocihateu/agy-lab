@@ -6,6 +6,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+from bundle_cli_linux import LINUX_CLI_CAP_PATCHES, LINUX_CLI_LAYOUTS  # noqa: E402
+from bundle_cli_windows import WINDOWS_CLI_CAP_PATCHES, WINDOWS_CLI_LAYOUTS  # noqa: E402
+from install_cli import SUPPORTED_CLI_VERSIONS  # noqa: E402
 from bundle_login import (  # noqa: E402
     PE64Image,
     STORAGE_LITERALS,
@@ -16,6 +19,7 @@ from bundle_login import (  # noqa: E402
     X64LeaPatch,
     X64LengthPatch,
     _patch_windows_x64,
+    _x64_originals,
     strip_pe_signature,
 )
 
@@ -55,6 +59,8 @@ def make_pe(certificate=False):
 
     section(0, b".text", 0x1000, 0x200)
     section(1, b".rdata", 0x3000, 0x400)
+    struct.pack_into("<I", data, section_table + 36, 0x60000020)
+    struct.pack_into("<I", data, section_table + 40 + 36, 0x40000040)
     if certificate:
         certificate_offset = len(data)
         payload = b"CERTIFICATE-TEST!"
@@ -194,12 +200,9 @@ class WindowsPEPatchTest(unittest.TestCase):
                 self.assertEqual(immediate, 7)
 
     def test_layout_templates_target_original_literals(self):
-        for layout in set(WINDOWS_X64_LAYOUTS.values()):
-            original_targets = {
-                "account": layout.original_account_rva,
-                "fallback": layout.original_fallback_rva,
-                "plugin": layout.original_plugin_rva,
-            }
+        layouts = set(WINDOWS_X64_LAYOUTS.values()).union(WINDOWS_CLI_LAYOUTS.values(), LINUX_CLI_LAYOUTS.values())
+        for layout in layouts:
+            original_targets = _x64_originals(layout)
             for patch in layout.loads:
                 with self.subTest(rva=hex(patch.rva), function=patch.function):
                     expected = bytes.fromhex(patch.expected_hex)
@@ -211,6 +214,49 @@ class WindowsPEPatchTest(unittest.TestCase):
                     expected = bytes.fromhex(patch.expected_hex)
                     immediate = struct.unpack_from("<I", expected, patch.immediate_offset)[0]
                     self.assertEqual(immediate, 7)
+
+    def test_cli_layouts_cover_context_and_storage_names(self):
+        login_versions = SUPPORTED_CLI_VERSIONS[SUPPORTED_CLI_VERSIONS.index("1.5.28"):]
+        for caps, layouts in ((WINDOWS_CLI_CAP_PATCHES, WINDOWS_CLI_LAYOUTS),
+                              (LINUX_CLI_CAP_PATCHES, LINUX_CLI_LAYOUTS)):
+            self.assertEqual(set(caps), set(SUPPORTED_CLI_VERSIONS))
+            self.assertEqual(set(caps), set(layouts))
+            for version in login_versions:
+                with self.subTest(version=version, cap=caps[version]):
+                    storage = "cli/backend/auth.newSlottedTokenStorage"
+                    if version == "1.5.28":
+                        storage = "cli/backend/auth/unified.NewSlottedTokenStorage"
+                    loads = layouts[version].loads
+                    self.assertEqual({p.function for p in loads if p.literal == "unified"},
+                                     {"authclient.NewAuthClient", storage})
+                    self.assertIn("main.resolveCLIAuthEnv", {p.function for p in loads if p.literal == "account"})
+
+    def test_modern_desktop_and_cli_layouts_isolate_unified_storage(self):
+        fallback_paths = {
+            "codeassistclient.DefaultKeyringMarkerPath",
+            "codeassistclient.DefaultUnifiedSessionFlagPath",
+            "codeassistclient.DefaultTokenFilePath",
+        }
+        for version, layout, expected_unified in (
+            ("2.39.0", WINDOWS_X64_LAYOUTS["2.39.0"], {"authclient.NewAuthClient"}),
+            ("2.40.0", WINDOWS_X64_LAYOUTS["2.40.0"], {"authclient.NewAuthClient"}),
+            ("2.41.1", WINDOWS_X64_LAYOUTS["2.41.1"], {"authclient.NewAuthClient"}),
+            ("2.41.2", WINDOWS_X64_LAYOUTS["2.41.2"], {"authclient.NewAuthClient"}),
+            ("1.5.25", WINDOWS_CLI_LAYOUTS["1.5.25"], {"authclient.NewAuthClient"}),
+            ("1.5.26", WINDOWS_CLI_LAYOUTS["1.5.26"], {"authclient.NewAuthClient"}),
+            ("1.5.27", WINDOWS_CLI_LAYOUTS["1.5.27"], {
+                "authclient.NewAuthClient",
+                "cli/backend/auth.newSlottedCompositeTokenStorage",
+            }),
+        ):
+            with self.subTest(version=version):
+                self.assertEqual({pointer.literal for pointer in layout.pointers}, {"plugin", "byok"})
+                self.assertEqual({patch.literal for patch in layout.loads}, {"account", "fallback", "plugin", "unified"})
+                unified = [patch for patch in layout.loads if patch.literal == "unified"]
+                self.assertEqual(len(unified), len(expected_unified))
+                self.assertEqual({patch.function.split(" ", 1)[0] for patch in unified}, expected_unified)
+                self.assertEqual({patch.function for patch in layout.loads if patch.literal == "fallback"}, fallback_paths)
+                self.assertEqual({patch.function for patch in layout.length_loads}, fallback_paths)
 
     def strip_in_dist(self, data):
         dist = Path(__file__).resolve().parent.parent / "dist"

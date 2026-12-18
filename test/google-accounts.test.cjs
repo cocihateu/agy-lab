@@ -345,7 +345,7 @@ test('does not overwrite the store when the slot value is malformed', async t =>
   slot.value = value('a@example.test');
   await accounts.list();
   const original = fs.readFileSync(storageFile, 'utf8');
-  for (const invalid of ['bad', 'go-keyring-base64:abc', value('', 'token'), value('b@example.test', '')]) {
+  for (const invalid of ['bad', 'go-keyring-base64:abc', encoded({ token: {} }), value('b@example.test', '')]) {
     slot.value = invalid;
     await assert.rejects(accounts.list(), { message: '无法识别 Lab 的 Google 登录格式。' });
     assert.equal(fs.readFileSync(storageFile, 'utf8'), original);
@@ -885,4 +885,39 @@ test('reloadActive has an unsupported default on platforms without a credential 
   const defaults = require(modulePath);
   assert.deepEqual(await defaults.list(), { supported: false, accounts: [] });
   await assert.rejects(defaults.reloadActive(), { message: '此平台暂不支持切换 Google 账号。' });
+});
+
+test('lists and switches a native login with email in its ID token', async t => {
+  const { accounts, slot, stored } = fixture(t);
+  const first = payload('first@example.test', 'fixture-first');
+  first.id_token = `header.${Buffer.from(JSON.stringify({ email: first.id_token_email })).toString('base64url')}.signature`;
+  delete first.id_token_email;
+  const original = encoded(first);
+  slot.value = original;
+  assert.deepEqual((await accounts.list()).accounts, [{ email: 'first@example.test', current: true }]);
+  assert.equal(stored().accounts[0].value, original);
+  await accounts.prepareAdd();
+  slot.value = value('second@example.test', 'fixture-second');
+  await accounts.list();
+  const switched = await accounts.switchTo('first@example.test');
+  assert.equal(switched.accounts.find(row => row.current).email, 'first@example.test');
+  assert.equal(slot.value, original);
+});
+
+test('passes the ID-token email to renewal without modifying the stored login before it succeeds', async t => {
+  const first = payload('first@example.test', 'fixture-first');
+  first.token.expiry = '2000-01-01T00:00:00Z';
+  first.id_token = `header.${Buffer.from(JSON.stringify({ email: first.id_token_email })).toString('base64url')}.signature`;
+  delete first.id_token_email;
+  const original = encoded(first);
+  const { accounts, slot, seedStore, stored } = fixture(t, { refresh: async (_token, { savedProfile }) => {
+    assert.equal(savedProfile.id_token_email, 'first@example.test');
+    assert.equal(stored().accounts[0].value, original);
+    return { ...savedProfile, token: { ...savedProfile.token, expiry: '2030-01-01T00:00:00Z' } };
+  } });
+  seedStore({ accounts: [{ email: 'first@example.test', value: original }] });
+  slot.value = value('second@example.test', 'fixture-second');
+  const switched = await accounts.switchTo('first@example.test');
+  assert.equal(switched.accounts.find(row => row.current).email, 'first@example.test');
+  assert.equal(JSON.parse(slot.payloadOf(slot.value)).id_token_email, 'first@example.test');
 });

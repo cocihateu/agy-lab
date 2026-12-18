@@ -69,7 +69,11 @@ window.addEventListener('DOMContentLoaded', () => {
     const head = node('div', undefined, 'ptmod-nm-model-head');
     const titleWrap = node('div', undefined, 'ptmod-nm-model-title');
     titleWrap.append(node('span', record.label || record.model, 'ptmod-nm-name'));
-    const wireLabel = record.wireApi === 'responses' ? 'Responses' : 'Chat Completions';
+    const wireLabel = record.wireApi === 'responses'
+      ? 'Responses'
+      : record.wireApi === 'anthropic'
+        ? 'Anthropic Messages'
+        : 'Chat Completions';
     const effortCount = Array.isArray(record.efforts) ? record.efforts.length : 0;
     const contextInfo = record.discoveredContextTokens
       ? `上下文跟随服务 (${Math.round(record.discoveredContextTokens / 1000)}K)`
@@ -101,7 +105,7 @@ window.addEventListener('DOMContentLoaded', () => {
     label.maxLength = 200;
 
     const format = node('select');
-    for (const [value, title] of [['chat', 'Chat Completions'], ['responses', 'Responses']]) {
+    for (const [value, title] of [['chat', 'Chat Completions'], ['responses', 'Responses'], ['anthropic', 'Anthropic Messages']]) {
       const option = node('option', title);
       option.value = value;
       format.append(option);

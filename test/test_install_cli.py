@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,18 @@ class CliInstallTest(unittest.TestCase):
         self.assertEqual((self.cli_dir / "bin" / "agy").read_bytes(), original)
         self.assertEqual(self.source.read_bytes(), original)
 
+    def test_records_the_source_version_on_install_and_update(self):
+        self.assertEqual(install_cli.SUPPORTED_CLI_VERSIONS, (
+            "1.5.16", "1.5.25", "1.5.26", "1.5.27", "1.5.28", "1.5.29", "1.5.30", "1.5.31", "1.5.32",
+        ))
+        self.assertEqual(install_cli.SUPPORTED_CLI_VERSION, "1.5.32")
+        for version in install_cli.SUPPORTED_CLI_VERSIONS:
+            with self.subTest(version=version):
+                self.write_source(version)
+                self.install()
+                metadata = json.loads((self.cli_dir / "install.json").read_text())
+                self.assertEqual(metadata["version"], version)
+
     def test_updates_managed_files_and_keeps_other_cli_data(self):
         self.install()
         session = self.cli_dir / "session"
@@ -57,6 +70,47 @@ class CliInstallTest(unittest.TestCase):
         self.install()
         self.assertEqual((self.cli_dir / "cli-launcher.cjs").read_text(), "console.log('updated launcher');\n")
         self.assertEqual(session.read_text(), "existing session")
+
+    def test_waiting_update_rechecks_the_version_after_acquiring_the_process_lock(self):
+        self.install()
+        marker = self.cli_dir / "install.json"
+        existing = json.loads(marker.read_text(encoding="utf-8"))
+        env = {**os.environ, "AGY_LAB_CLI_UPDATE_FROM_VERSION": existing["labVersion"]}
+        child = None
+        try:
+            with install_cli.lock_installation(self.cli_dir.resolve()):
+                child = subprocess.Popen(
+                    [sys.executable, SCRIPT, "--source", self.source, "--update-dir", self.cli_dir, "--node", self.node],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    child.communicate(timeout=0.5)
+                marker.write_text(json.dumps({**existing, "labVersion": "9.0.0"}), encoding="utf-8")
+            _, error = child.communicate(timeout=5)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertIn("版本发生变化", error)
+            self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["labVersion"], "9.0.0")
+        finally:
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.communicate(timeout=5)
+
+    def test_portable_update_only_needs_write_access_to_the_lab_directory(self):
+        self.cli_dir.mkdir(parents=True)
+        old = {"product": install_cli.PRODUCT, "version": "1.5.16", "portable": True}
+        (self.cli_dir / "install.json").write_text(json.dumps(old), encoding="utf-8")
+        note = self.cli_dir / "notes.txt"
+        note.write_text("keep", encoding="utf-8")
+        self.cli_dir.parent.chmod(0o555)
+        try:
+            for version in ("1.5.16", install_cli.SUPPORTED_CLI_VERSION):
+                self.write_source(version)
+                install_cli.install(self.source, self.cli_dir, None, self.node, self.launcher, update=True)
+                self.assertEqual(install_cli.check_cli(self.cli_dir / "bin" / "agy"), version)
+            self.assertEqual(note.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(list(self.cli_dir.parent.iterdir()), [self.cli_dir])
+        finally:
+            self.cli_dir.parent.chmod(0o755)
 
     def test_existing_unmanaged_entry_and_unsupported_cli_are_preserved(self):
         self.bin_dir.mkdir(parents=True)
@@ -68,7 +122,8 @@ class CliInstallTest(unittest.TestCase):
         self.assertFalse(self.cli_dir.exists())
         entry.unlink()
         self.write_source("1.6.0")
-        with self.assertRaisesRegex(RuntimeError, "目前支持 agy 1.5.16"):
+        supported = " / ".join(install_cli.SUPPORTED_CLI_VERSIONS)
+        with self.assertRaisesRegex(RuntimeError, f"目前支持 agy {re.escape(supported)}，"):
             self.install()
         self.assertFalse(self.cli_dir.exists())
 
@@ -98,6 +153,11 @@ class CliInstallTest(unittest.TestCase):
         existing.write_text("keep", encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "构建目录必须为空"):
             install_cli.install(self.source, self.cli_dir, self.bin_dir, self.node, self.launcher, portable=True)
+        with self.assertRaisesRegex(RuntimeError, "无法覆盖未知目录"):
+            self.install()
+        with self.assertRaisesRegex(RuntimeError, "找不到已安装的 agy-lab"):
+            install_cli.install(self.source, self.cli_dir, self.bin_dir, self.node, self.launcher, update=True)
+        self.assertEqual(list(self.cli_dir.iterdir()), [existing])
         self.assertEqual(existing.read_text(), "keep")
         self.assertFalse(self.bin_dir.exists())
 
@@ -129,20 +189,47 @@ class PortableGoogleLoginTest(unittest.TestCase):
                 install_cli.install(source, output, root / "bin", Path(shutil.which("node")), portable=True)
             self.assertFalse(output.exists())
 
-    def test_official_x64_fixtures_build_platform_entries_with_google_mode(self):
-        fixtures = install_cli.PROJECT_ROOT / "build/source/agy-cli-1.5.16"
-        sources = [(fixtures / "windows_amd64/agy.exe", "agy-lab.cmd"), (fixtures / "linux_amd64/agy", "agy-lab")]
-        available = [(source, entry) for source, entry in sources if source.is_file()]
+    def test_official_fixtures_build_platform_entries_with_google_mode(self):
+        fixtures = install_cli.PROJECT_ROOT / "build/source"
+        names = {
+            "1.5.16": ("agy.exe", "agy"),
+            "1.5.25": ("agy.exe", "agy"),
+            "1.5.26": ("cli_windows_x64.exe", "antigravity"),
+        }
+        for version in install_cli.SUPPORTED_CLI_VERSIONS:
+            names.setdefault(version, ("antigravity.exe", "antigravity"))
+        sources = [
+            (version, fixtures / f"agy-cli-{version}" / platform / binary, entry)
+            for version, (windows, linux) in names.items()
+            for platform, binary, entry in (
+                ("windows_amd64", windows, "agy-lab.cmd"), ("linux_amd64", linux, "agy-lab"),
+                ("windows_x64", windows, "agy-lab.cmd"), ("linux_x64", linux, "agy-lab"),
+                ("windows_arm64", "antigravity.exe", "agy-lab.cmd"),
+                ("linux_arm64", "antigravity", "agy-lab"),
+                ("linux_arm64_musl", "antigravity", "agy-lab"),
+            )
+        ]
+        for version in install_cli.SUPPORTED_CLI_VERSIONS[install_cli.SUPPORTED_CLI_VERSIONS.index("1.5.32"):]:
+            root = fixtures / f"agy-cli-{version}"
+            sources.append((version, root / "linux_x64_musl/antigravity", "agy-lab"))
+            if sys.platform == "darwin":
+                sources.append((version, root / "mac_x64/antigravity", "agy-lab"))
+        available = [(version, source, entry) for version, source, entry in sources if source.is_file()]
         if not available:
-            self.skipTest("official x64 CLI fixtures not installed")
+            self.skipTest("official CLI fixtures not installed")
         node = Path(shutil.which("node"))
-        for source, entry in available:
-            with self.subTest(platform=source.parent.name), tempfile.TemporaryDirectory() as temp:
+        for version, source, entry in available:
+            with self.subTest(version=version, platform=source.parent.name), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 output = root / "portable"
                 command = install_cli.install(source, output, root / "bin", node, portable=True)
                 self.assertEqual(command.name, entry)
-                self.assertTrue((output / "bin" / source.name).is_file())
+                installed_binary = "agy.exe" if entry.endswith(".cmd") else "agy"
+                self.assertTrue((output / "bin" / installed_binary).is_file())
+                metadata = json.loads((output / "install.json").read_text())
+                self.assertEqual(metadata["version"], version)
+                self.assertIs(metadata["googleLogin"], True)
+                self.assertEqual(metadata["arch"], "arm64" if "arm64" in source.parent.name else "x64")
                 env = {**os.environ, "AGY_LAB_CLI_HOME": str(root / "profile")}
                 result = subprocess.run([node, output / "cli-launcher.cjs", "mode", "google"],
                                         env=env, capture_output=True, encoding="utf-8", check=True)

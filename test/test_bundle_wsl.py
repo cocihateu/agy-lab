@@ -1,22 +1,34 @@
+import importlib.util
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from http.client import HTTPMessage
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
 
+from bundle_cli_linux import LINUX_CLI_CAP_PATCHES, LINUX_CLI_LAYOUTS  # noqa: E402
 from bundle_login import (  # noqa: E402
-    STORAGE_LITERALS, X64Layout, X64LeaPatch, X64LengthPatch, X64Pointer, literal_block, patch_x64_layout,
+    STORAGE_LITERALS, X64Layout, X64LeaPatch, X64LengthPatch, X64Pointer, _x64_originals,
+    literal_block, patch_x64_layout,
 )
-from bundle_base import keep_wsl_nat_proxy, patch_language_server, patch_wsl_auth_app  # noqa: E402
+from bundle_base import patch_language_server, patch_wsl_auth_app  # noqa: E402
 from bundle_linux_server import (  # noqa: E402
     LINUX_X64_CAP_PATCHES,
     LINUX_X64_LAYOUTS,
     LINUX_X64_SERVER_SHA256,
     ElfX64Image,
 )
+
+peer_spec = importlib.util.spec_from_file_location("wsl_http_peer", ROOT / "lab" / "wsl-http-peer.py")
+wsl_peer = importlib.util.module_from_spec(peer_spec)
+peer_spec.loader.exec_module(wsl_peer)
 
 
 def make_elf(vaddr=0, filesz=0x80):
@@ -91,12 +103,8 @@ def populated_flat(fill):
 
 class LinuxLayoutTest(unittest.TestCase):
     def test_instruction_templates_target_native_literals(self):
-        for layout in set(LINUX_X64_LAYOUTS.values()):
-            targets = {
-                "account": layout.original_account_rva,
-                "fallback": layout.original_fallback_rva,
-                "plugin": layout.original_plugin_rva,
-            }
+        for layout in set(LINUX_X64_LAYOUTS.values()) | set(LINUX_CLI_LAYOUTS.values()):
+            targets = _x64_originals(layout)
             for patch in layout.loads:
                 with self.subTest(rva=hex(patch.rva), function=patch.function):
                     expected = bytes.fromhex(patch.expected_hex)
@@ -111,6 +119,7 @@ class LinuxLayoutTest(unittest.TestCase):
         expected = set(LINUX_X64_LAYOUTS)
         self.assertEqual(set(LINUX_X64_CAP_PATCHES), expected)
         self.assertEqual(set(LINUX_X64_SERVER_SHA256), expected)
+        self.assertEqual(set(LINUX_CLI_CAP_PATCHES), set(LINUX_CLI_LAYOUTS))
 
 
 class ElfImageTest(unittest.TestCase):
@@ -229,8 +238,12 @@ class WslDesktopLaunchTest(unittest.TestCase):
         native = r"""
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const shellEnvReads = { take: async () => ({}) };
-const wsl_1 = { wslShellArgs: (_distro, script) => [script] };
+const { spawnSync } = require('node:child_process');
+process.env = {};
+let shellEnv = {};
+let distroExports = '';
+const shellEnvReads = { take: async () => shellEnv };
+const wsl_1 = { WSL_ENV_EXPORTS_VAR: 'AGY_WSL_ENV_EXPORTS', wslShellArgs: (_distro, script) => [script] };
 const lsDefaults_1 = { LS_CLOUD_CODE_ENDPOINT: 'https://google.example', baseLsArgs: () => ['--cloud_code_endpoint', 'https://google.example'] };
 const authBootstrap_1 = { appendWslAuthEnvForwarding: env => { env.WSLENV = 'native/u'; } };
 const LS_RESTART_EXIT_CODE = 42;
@@ -240,7 +253,12 @@ let lastSpawn;
 function clearLsProcess() { _lsProcess = null; }
 async function startLanguageServer(port, csrf, options = {}) {
     const { hostBridgeUrl, hostBridgeToken, wsl } = options;
-    const loginShellEnv = await shellEnvReads.take();
+    const [loginShellEnv, wslEnvExports] = await Promise.all([
+        shellEnvReads.take(),
+        wsl
+            ? Promise.resolve(distroExports)
+            : Promise.resolve(''),
+    ]);
     if (_intentionalTermination) {
         throw new Error('Language server startup aborted during shutdown');
     }
@@ -256,7 +274,8 @@ async function startLanguageServer(port, csrf, options = {}) {
         const env = { ...process.env, ...loginShellEnv };
         let spawnArgs = args;
         if (wsl) {
-            spawnArgs = (0, wsl_1.wslShellArgs)(wsl.distro, `ANTIGRAVITY_VSCODE_HOST=1 exec "${wsl.binaryPath}" "$@"`, args);
+            /* wslBootstrap */
+            spawnArgs = (0, wsl_1.wslShellArgs)(wsl.distro, wslBootstrap, args);
             (0, authBootstrap_1.appendWslAuthEnvForwarding)(env);
         }
         _lsProcess = new EventEmitter();
@@ -303,13 +322,18 @@ async function shouldRestart(code, signal) {
     const handle = await startLanguageServer(0, 'test-csrf', options);
     assert.deepEqual(relay.sessions[0].requested, ['Ubuntu', 'http://127.0.0.1:8000', 'https://google.example',
         { hostBridgeUrl: options.hostBridgeUrl }]);
+    const cloudFlag = lastSpawn.args.indexOf('--cloud_code_endpoint');
+    assert.notEqual(cloudFlag, -1);
+    assert.equal(lastSpawn.args[cloudFlag + 1], 'http://127.0.0.1:8007');
     assert.ok(lastSpawn.args.includes('--host_bridge_url=http://127.0.0.1:8006'));
     assert.ok(lastSpawn.args.includes('--read_host_bridge_token_from_stdin'));
     assert.deepEqual(lastSpawn.stdin, ['test-auth\n']);
-    assert.equal(lastSpawn.env.WSLENV, 'native/u:HTTP_PROXY/u');
+    assert.equal(lastSpawn.env.WSLENV, 'native/u:ANTIGRAVITY_AUTH_SUCCESS_APP/u');
     assert.equal(lastSpawn.env.ANTIGRAVITY_AUTH_SUCCESS_APP, 'antigravity-cli');
     assert.deepEqual(lastSpawn.spawnArgs, ['ANTIGRAVITY_AUTH_SUCCESS_APP=antigravity-cli ANTIGRAVITY_VSCODE_HOST=1 exec "/test/language_server" "$@"']);
-    assert.equal(lastSpawn.env.HTTP_PROXY, 'http://127.0.0.1:8007');
+    assert.equal(lastSpawn.env.AGY_LAB_GEMINI_API_URL, undefined);
+    assert.equal(lastSpawn.env.HTTP_PROXY, undefined);
+    assert.equal(lastSpawn.env.http_proxy, undefined);
     assert.equal(relay.sessions[0].closed, false);
     relay.sessions[0].disconnect();
     assert.deepEqual(lastSpawn.stdin, ['test-auth\n', 'closed']);
@@ -328,8 +352,37 @@ async function shouldRestart(code, signal) {
     await startLanguageServer(0, 'test-csrf', { ...options, wsl: null });
     assert.equal(lastSpawn.env.ANTIGRAVITY_AUTH_SUCCESS_APP, 'antigravity-cli');
     assert.ok(lastSpawn.args.includes('--host_bridge_url=http://127.0.0.1:8005'));
-    assert.notEqual(lastSpawn.env.HTTP_PROXY, 'http://127.0.0.1:8007');
+    assert.equal(lastSpawn.env.AGY_LAB_GEMINI_API_URL, 'http://127.0.0.1:8000');
+    assert.equal(lastSpawn.env.HTTP_PROXY, 'http://127.0.0.1:8010');
+    const proxy = require('./lab/proxy-desktop.cjs');
+    assert.equal(proxy.lookups, 1);
+    proxy.failLookup = true;
+    shellEnv = { https_proxy: 'http://shell.invalid:8118' };
+    await startLanguageServer(0, 'test-csrf', { ...options, wsl: null });
+    assert.equal(lastSpawn.env.https_proxy, 'http://shell.invalid:8118');
+    assert.equal(lastSpawn.env.AGY_LAB_GEMINI_API_URL, 'http://127.0.0.1:8000');
+    assert.equal(lastSpawn.env.HTTP_PROXY, undefined);
+    assert.equal(proxy.lookups, 1);
     assert.equal(relay.sessions.length, 4);
+    if (process.platform !== 'win32') {
+        shellEnv = { HTTP_PROXY: 'http://parent.invalid:3128', http_proxy: 'http://parent.invalid:3129' };
+        const linuxOptions = { ...options, wsl: { ...options.wsl, binaryPath: '/bin/sh' } };
+        for (const distroApp of ['', 'antigravity', 'agy-lab']) {
+            const distroProxy = ['http://distro.invalid:8080', 'http://distro.invalid:8081'];
+            distroExports = distroApp ? `export ANTIGRAVITY_AUTH_SUCCESS_APP=${distroApp}
+export HTTP_PROXY=${distroProxy[0]}
+export http_proxy=${distroProxy[1]}` : '';
+            const launch = await startLanguageServer(0, 'test-csrf', linuxOptions);
+            const result = spawnSync('/bin/sh', ['-c', lastSpawn.spawnArgs[0], 'sh', '-c',
+                'printf "%s|%s|%s|%s" "$ANTIGRAVITY_AUTH_SUCCESS_APP" "$ANTIGRAVITY_VSCODE_HOST" "$HTTP_PROXY" "$http_proxy"'],
+                { env: { ...lastSpawn.env, AGY_WSL_ENV_EXPORTS: distroExports }, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            const expectedProxy = distroApp ? distroProxy : [shellEnv.HTTP_PROXY, shellEnv.http_proxy];
+            assert.equal(result.stdout, ['antigravity-cli', '1', ...expectedProxy].join('|'));
+            launch.process.emit('exit', 0, null);
+            await launch.exitPromise;
+        }
+    }
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         with tempfile.TemporaryDirectory() as directory:
@@ -339,10 +392,22 @@ async function shouldRestart(code, signal) {
             electron = root / "node_modules" / "electron"
             electron.mkdir(parents=True)
             (electron / "index.js").write_text("exports.app = { getPath: () => '.' };", encoding="utf-8")
-            (runtime / "languageServer.js").write_text(native, encoding="utf-8")
+            (runtime / "languageServer.js").write_text(native.replace("/* wslBootstrap */", WSL_BOOTSTRAP), encoding="utf-8")
             (runtime / "lab" / "cloud-desktop.cjs").write_text(
-                "exports.cloudEndpoint = async () => 'http://127.0.0.1:8000';", encoding="utf-8",
+                "exports.cloudEndpoint = async () => 'http://127.0.0.1:8000';"
+                "exports.geminiEnvironment = url => ({ AGY_LAB_GEMINI_API_URL: url });", encoding="utf-8",
             )
+            (runtime / "lab" / "proxy-desktop.cjs").write_text("""
+exports.lookups = 0;
+exports.languageServerProxyEnv = async ({ env, cloudEndpoint }) => {
+    if (cloudEndpoint !== 'http://127.0.0.1:8000') throw new Error('unexpected native cloud endpoint');
+    if (env.https_proxy) return { env: {} };
+    exports.lookups++;
+    if (exports.failLookup) throw new Error('PAC lookup failed');
+    return { env: { HTTP_PROXY: 'http://127.0.0.1:8010' } };
+};
+exports.applyEnv = (env, descriptor) => Object.assign(env, descriptor.env);
+""", encoding="utf-8")
             (runtime / "lab" / "wsl.cjs").write_text("""
 exports.sessions = [];
 exports.prepareServer = async (...requested) => {
@@ -352,59 +417,18 @@ exports.prepareServer = async (...requested) => {
         geminiDir: '/home/fixture/.agy-lab/gemini',
         cloudEndpoint: 'http://127.0.0.1:8007',
         hostBridgeUrl: 'http://127.0.0.1:8006',
-        proxyEnv: 'http://127.0.0.1:8007',
         close: () => { session.closed = true; },
         onDisconnect: stop => { session.disconnect = stop; },
     };
 };
-exports.forwardEnv = (env, relay) => {
-    env.HTTP_PROXY = relay;
-    env.WSLENV += ':HTTP_PROXY/u';
+exports.forwardEnv = (env) => {
+    env.WSLENV += ':ANTIGRAVITY_AUTH_SUCCESS_APP/u';
 };
 """, encoding="utf-8")
             patch_language_server(root, wsl_nat=True)
             result = subprocess.run(["node", str(runtime / "languageServer.js")], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_nat_proxy_outlives_the_exported_distro_environment(self):
-        # 2.38.0 evals the distro's login-shell and Windows proxy exports right before exec.
-        source = 'const script = `eval "$${wsl_1.WSL_ENV_EXPORTS_VAR}"; unset ${wsl_1.WSL_ENV_EXPORTS_VAR}; printf %s "$HTTP_PROXY"`;'
-        render = (
-            "const wsl_1 = { WSL_ENV_EXPORTS_VAR: 'AGY_WSL_ENV_EXPORTS' };"
-            "const labWsl = process.argv[1] ? { proxyEnv: process.argv[1] } : null;"
-            + keep_wsl_nat_proxy(source) + "process.stdout.write(script);"
-        )
-        env = {"PATH": "/usr/bin:/bin", "HTTP_PROXY": "http://lab:token@127.0.0.1:9",
-               "AGY_WSL_ENV_EXPORTS": "export HTTP_PROXY='http://corp.example:3128'\nexport NO_PROXY=localhost"}
-        for proxy, expected in (("on", "http://lab:token@127.0.0.1:9"), ("", "http://corp.example:3128")):
-            script = subprocess.run(["node", "-e", render, proxy], capture_output=True, text=True, check=True).stdout
-            result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, check=True)
-            self.assertEqual(result.stdout, expected)
-
-    @unittest.skipIf(sys.platform == "win32", "requires a POSIX shell")
-    def test_wsl_callback_scheme_survives_distro_exports(self):
-        bootstrap = patch_wsl_auth_app(keep_wsl_nat_proxy(WSL_BOOTSTRAP))
-        render = (
-            "const wsl_1 = { WSL_ENV_EXPORTS_VAR: 'AGY_WSL_ENV_EXPORTS' };"
-            "const wsl = { binaryPath: '/bin/sh' };"
-            "const wslEnvExports = process.argv[1];"
-            "const labWsl = { proxyEnv: true };"
-            + bootstrap + "process.stdout.write(wslBootstrap);"
-        )
-        proxy = "http://127.0.0.1:9"
-        for distro_app in (None, "antigravity", "agy-lab"):
-            with self.subTest(distro_app=distro_app):
-                exports = (
-                    f"export ANTIGRAVITY_AUTH_SUCCESS_APP='{distro_app}'\nexport HTTP_PROXY='http://corp.example:3128'"
-                    if distro_app else ""
-                )
-                script = subprocess.run(["node", "-e", render, exports], capture_output=True, text=True, check=True).stdout
-                result = subprocess.run(
-                    ["sh", "-c", script, "sh", "-c", 'printf "%s|%s|%s" "$ANTIGRAVITY_AUTH_SUCCESS_APP" "$ANTIGRAVITY_VSCODE_HOST" "$HTTP_PROXY"'],
-                    env={"PATH": "/usr/bin:/bin", "HTTP_PROXY": proxy, "AGY_WSL_ENV_EXPORTS": exports},
-                    capture_output=True, text=True, check=True,
-                )
-                self.assertEqual(result.stdout, f"antigravity-cli|1|{proxy}")
 
     def test_callback_patch_rejects_unexpected_hook_counts(self):
         for source, expected, found in (("", 1, 0), ("WSL_ENV_EXPORTS_VAR " + WSL_EXEC, 2, 1)):
@@ -476,6 +500,85 @@ async function shouldRestart(code, signal) {
             self.assertIn("prepareServer(wsl.distro, labCloudEndpoint, lsDefaults_1.LS_CLOUD_CODE_ENDPOINT)", result)
             self.assertIn("forwardEnv(env);", result)
             self.assertNotIn("onDisconnect", result)
+
+
+class WslHttpPeerAuthTest(unittest.TestCase):
+    client_port = 55001
+    server_port = 55002
+    uid = 1000
+
+    @staticmethod
+    def linux_row(local_port, remote_port, state, uid):
+        return f"   0: 0100007F:{local_port:04X} 0100007F:{remote_port:04X} {state} 0:0 0:0 0 {uid} 0 1234\n"
+
+    def test_linux_checks_client_tuple_owner_and_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory) / "tcp"
+            server_row = self.linux_row(self.server_port, self.client_port, "01", self.uid)
+            for state, owner, expected_uid, accepted in (
+                ("01", 1000, 1000, True), ("04", 1000, 1000, True), ("05", 1000, 1000, True),
+                ("01", 1001, 1000, False), ("01", 0, 0, True), ("06", 0, 0, False),
+                ("0A", 1000, 1000, False), ("FF", 1000, 1000, False),
+            ):
+                with self.subTest(state=state, owner=owner, expected_uid=expected_uid):
+                    client_row = self.linux_row(self.client_port, self.server_port, state, owner)
+                    proc.write_text("sl local_address rem_address st queues timer retrnsmt uid\n" + server_row + client_row,
+                                    encoding="ascii")
+                    self.assertEqual(wsl_peer.peer_same_uid_linux(self.client_port, self.server_port, expected_uid, proc), accepted)
+
+    def test_linux_refuses_unknown_or_missing_socket_table_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory) / "tcp"
+            self.assertFalse(wsl_peer.peer_same_uid_linux(self.client_port, self.server_port, self.uid, proc))
+            proc.write_text("header\n" + self.linux_row(self.server_port, self.client_port, "01", self.uid),
+                            encoding="ascii")
+            self.assertFalse(wsl_peer.peer_same_uid_linux(self.client_port, self.server_port, self.uid, proc))
+
+    def test_darwin_requires_client_tuple_owner_and_active_state_in_one_record(self):
+        client = f"127.0.0.1:{self.client_port}"
+        server = f"127.0.0.1:{self.server_port}"
+        target = f"{client}->{server}"
+        for fields, accepted in (
+            (f"p42\nu1000\nf4\nn{target}\nTST=ESTABLISHED\n", True),
+            (f"p42\nu1000\nf4\nn{target}\nTST=FIN_WAIT_1\n", True),
+            (f"p42\nu1000\nf4\nn{target}\nTST=FIN_WAIT_2\n", True),
+            (f"p42\nu1000\nf4\nn{target}\nTST=TIME_WAIT\n", False),
+            (f"p42\nu1001\nf4\nn{target}\nTST=ESTABLISHED\n", False),
+            (f"p42\nu1000\nf4\nn{server}->{client}\nTST=ESTABLISHED\n", False),
+            (f"p42\nu1000\nf4\nn{target}\nf5\nTST=ESTABLISHED\n", False),
+            (f"p42\nu1000\np43\nf4\nn{target}\nTST=ESTABLISHED\n", False),
+            ("", False),
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(wsl_peer.parse_darwin_lsof(fields, self.client_port, self.server_port, self.uid), accepted)
+
+    def test_handler_rejects_uid_mismatch_on_cloud_and_host_routes(self):
+        def unexpected_open():
+            self.fail("Rejected request reached the relay session")
+
+        session = SimpleNamespace(host_bridge=True, open_request=unexpected_open)
+        for service, target in (
+            ("cloud", "/v1internal:fetchAvailableModels"),
+            ("host", "/exa.host_bridge_pb.HostBridgeService/GetUpdateStatus"),
+        ):
+            with self.subTest(service=service):
+                handler = wsl_peer.PeerHandler.__new__(wsl_peer.PeerHandler)
+                handler.requestline = f"GET {target} HTTP/1.1"
+                handler.request_version = "HTTP/1.1"
+                handler.server = SimpleNamespace(server_port=self.server_port, session=session)
+                handler.connection = object()
+                handler.headers = HTTPMessage()
+                handler.headers["Host"] = f"127.0.0.1:{self.server_port}"
+                if service == "host":
+                    handler.headers["Authorization"] = "Bearer synthetic-fixture"
+                handler.wfile = BytesIO()
+                with patch.object(wsl_peer, "peer_same_uid", return_value=True):
+                    self.assertEqual(handler.request_target(session), (service, target))
+                with patch.object(wsl_peer, "peer_same_uid", return_value=False) as check_uid:
+                    handler.do_GET()
+                check_uid.assert_called_once_with(handler.connection, self.server_port)
+                self.assertTrue(handler.close_connection)
+                self.assertEqual(handler.wfile.getvalue().splitlines()[0], b"HTTP/1.1 403 Forbidden")
 
 
 if __name__ == "__main__":

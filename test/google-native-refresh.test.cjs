@@ -3,11 +3,12 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
+const Module = require('node:module');
 const path = require('node:path');
 const { test } = require('node:test');
 const { createGoogleAccounts } = require('../lab/google-accounts.cjs');
 const { verifyRenewedGoogleProfile } = require('../lab/google-backup.cjs');
-const { clearPreviousRenewal, createNativeRenewal } = require('../lab/google-native-refresh.cjs');
+const { clearPreviousRenewal, createNativeRenewal, refreshWithLanguageServer } = require('../lab/google-native-refresh.cjs');
 const { AICODE_SCOPE } = require('../lab/google-oauth.cjs');
 
 const readyLog = 'Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set';
@@ -55,11 +56,13 @@ function setup(t, { outcome = 'success', legacyFileMode = false, respond, reques
       assert.equal(port, 10001);
       assert.ok(csrf);
       const { root } = observations(csrf);
-      const file = path.join(root, '.agy-lab', 'jetski-standalone-oauth-token');
+      const flag = path.join(root, '.agy-lab', 'agy-lab-001-unified-session');
+      const unified = fs.existsSync(flag);
+      const file = path.join(root, '.agy-lab', `jetski-standalone-oauth-token${unified ? '-unified' : ''}`);
       const candidate = JSON.parse(fs.readFileSync(file, 'utf8'));
       assert.ok(Date.parse(candidate.token.expiry) < Date.now());
       probes.push(candidate.token.refresh_token);
-      if (respond) return respond({ root, candidate, save: next => fs.writeFileSync(file, JSON.stringify(next)) });
+      if (respond) return respond({ root, candidate, file, flag, unified, save: next => fs.writeFileSync(file, JSON.stringify(next)) });
       assert.equal(candidate.id_token_email, 'old@example.test');
       candidate.token.refresh_token = 'fixture-rotated';
       candidate.token.expiry = new Date(Date.now() + 3600000).toISOString();
@@ -73,7 +76,7 @@ function setup(t, { outcome = 'success', legacyFileMode = false, respond, reques
         assert.equal(url, 'https://oauth2.googleapis.com/tokeninfo');
         assert.equal(options.headers.authorization, 'Bearer fixture-access');
         return Response.json({ email: outcome === 'different-email' ? 'another@example.test' : email,
-          email_verified: true, scope: AICODE_SCOPE, expires_in: 3600 });
+          email_verified: true, sub: 'fixture-sub', scope: AICODE_SCOPE, expires_in: 3600 });
       },
     }),
   });
@@ -94,6 +97,69 @@ async function nativeSignIns({ accounts, slot }, expiry, metadata = {}) {
   await accounts.list();
   return current;
 }
+
+test('isolated renewal requests the verified native transport for each host version', () => {
+  const modulePath = require.resolve('../lab/google-native-refresh.cjs');
+  const originalLoad = Module._load;
+  const sentinel = new Error('isolated renewal entry verified');
+  let version = '2.40.0';
+  let received;
+  Module._load = function (request, parent, isMain) {
+    if (parent?.filename === modulePath) {
+      if (request === 'electron') return { app: { getVersion: () => version } };
+      if (request === '../languageServer.js') return { LS_BINARY: 'fixture-language-server' };
+      if (request === '../lsDefaults.js') return { baseLsArgs: options => { received = options; throw sentinel; } };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  try {
+    assert.throws(() => refreshWithLanguageServer('fixture', {}), error => error === sentinel);
+    assert.deepEqual(received, { ideVersion: '2.40.0', httpsServerPort: 0, appDataDir: 'agy-lab' });
+    version = '2.41.1';
+    assert.throws(() => refreshWithLanguageServer('fixture', {}), error => error === sentinel);
+    assert.deepEqual(received, { ideVersion: version, httpsServerPort: 0, httpServerPort: 0, appDataDir: 'agy-lab' });
+    version = '2.41.2';
+    assert.throws(() => refreshWithLanguageServer('fixture', {}), error => error === sentinel);
+    assert.deepEqual(received, { ideVersion: version, httpsServerPort: 0, httpServerPort: 0, appDataDir: 'agy-lab' });
+    version = '2.41.0';
+    assert.throws(() => refreshWithLanguageServer('fixture', {}), /不支持隔离续期/);
+  } finally {
+    Module._load = originalLoad;
+  }
+});
+
+test('2.41.1 checks both account endpoints on the isolated HTTP/2 loopback port', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-renew-h2c-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const worker = path.join(directory, 'worker.cjs');
+  fs.writeFileSync(worker, `
+    const assert = require('node:assert/strict');
+    const server = require('node:http2').createServer();
+    const paths = [];
+    server.on('stream', (stream, headers) => {
+      assert.equal(headers[':method'], 'POST');
+      assert.equal(headers['x-codeium-csrf-token'], process.env.ANTIGRAVITY_SERVER_CSRF_TOKEN);
+      paths.push(headers[':path']);
+      stream.resume();
+      stream.respond({ ':status': 200, 'content-type': 'application/json' });
+      if (paths.length === 1) return stream.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+      assert.deepEqual(paths, ['GetAuthStatus', 'GetUserStatus'].map(name =>
+        '/exa.language_server_pb.LanguageServerService/' + name));
+      stream.end(JSON.stringify({ userStatus: { email: 'old@example.test' } }));
+    });
+    server.listen(0, '127.0.0.1', () => {
+      console.log('${readyLog}');
+      console.log('Listening on random port at 0 for HTTPS');
+      console.log('Listening on random port at ' + server.address().port + ' for HTTP');
+    });
+    process.stdin.on('end', () => server.close()).resume();
+  `);
+  const refresh = createNativeRenewal({ userData: directory, executable: process.execPath,
+    args: [worker], useH2c: true, timeoutMs: 5000 });
+  const savedProfile = profile('old', Date.now() - 60000);
+  const result = await refresh(savedProfile.token.refresh_token, { savedProfile });
+  assert.deepEqual(result, { kind: 'verified-native-session', profile: savedProfile });
+});
 
 test('renews expired and near-expiry native Google accounts before replacing the current slot', async t => {
   for (const remaining of [-60000, 120000]) {
@@ -318,4 +384,47 @@ test('keeps a successful renewal when its private directory cannot be removed ye
   const renewed = await refresh('fixture-old', { savedProfile: profile('old', Date.now() - 60000), onRotation() {} });
   assert.equal(renewed.token.refresh_token, 'fixture-rotated');
   assert.doesNotMatch(warnings.mock.calls[0].arguments.join(' '), /private/);
+});
+
+
+test('native renewal identifies profiles whose email is present only in the ID token', async t => {
+  for (const fresh of [true, false]) {
+    await t.test(fresh ? 'renewed access' : 'verified native session', async t => {
+      const savedProfile = profile('old', Date.now() - 60000);
+      savedProfile.id_token = `header.${Buffer.from(JSON.stringify({
+        email: savedProfile.id_token_email, sub: 'fixture-sub', iss: 'accounts.google.com',
+      })).toString('base64url')}.signature`;
+      delete savedProfile.id_token_email;
+      const { refresh } = setup(t, {
+        respond({ candidate, save }) {
+          assert.equal(candidate.id_token_email, undefined);
+          if (fresh) {
+            candidate.token.expiry = new Date(Date.now() + 3600000).toISOString();
+            save(candidate);
+          }
+          return { authResult: { hasValidAuth: true } };
+        },
+        requestUserStatus: async () => ({ userStatus: { email: 'old@example.test' } }),
+      });
+      const renewed = await refresh('fixture-old', { savedProfile });
+      if (fresh) assert.equal(renewed.id_token_email, 'old@example.test');
+      else assert.equal(renewed.kind, 'verified-native-session');
+    });
+  }
+});
+
+test('native renewal stages a unified account in the unified file with its session flag', async t => {
+  const savedProfile = { ...profile('old', Date.now() - 60000), unified: true };
+  const { refresh } = setup(t, { respond({ root, candidate, file, flag, unified, save }) {
+    assert.equal(unified, true);
+    assert.equal(path.basename(file), 'jetski-standalone-oauth-token-unified');
+    assert.equal(fs.existsSync(path.join(root, '.agy-lab', 'jetski-standalone-oauth-token')), false);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(flag).mode & 0o777, 0o600);
+    candidate.token.expiry = new Date(Date.now() + 3600000).toISOString();
+    save(candidate);
+    return { authResult: { hasValidAuth: true } };
+  } });
+  const renewed = await refresh('fixture-old', { savedProfile });
+  assert.equal(renewed.unified, true);
+  assert.equal(renewed.id_token_email, 'old@example.test');
 });

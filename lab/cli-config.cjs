@@ -9,13 +9,14 @@ const { REASONING_EFFORTS } = require('./model-discovery.cjs');
 const { SIWC_RESOURCE_URL } = require('./siwc.cjs');
 const { contextTokensOf } = require('./native-models.cjs');
 const { effortsFor } = require('./reasoning.cjs');
-const { SUBSCRIPTION_SPEEDS } = require('./subscription-speed.cjs');
+const { SUBSCRIPTION_SPEEDS, supportsSpeed } = require('./subscription-speed.cjs');
 const { withCliLock } = require('./cli-lock.cjs');
 
 const CONFIG_FILE = 'connections.json';
+const SPEEDS_FILE = 'connection-speeds.json';
 const SPEED_FIELDS = SUBSCRIPTION_SPEEDS.map(({ field }) => field);
 const FIELDS = new Set(['id', 'model', 'label', 'auth', 'baseUrl', 'apiKeyEnv', 'wireApi', 'contextTokens',
-  'effortOverride', 'reasoningEfforts', ...SPEED_FIELDS]);
+  'effortOverride', 'reasoningEfforts', 'supportsImages', ...SPEED_FIELDS]);
 const CLI_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 // A ChatGPT subscription connection uses the signed-in account instead of an address and key.
 const CHATGPT = 'chatgpt';
@@ -62,10 +63,16 @@ function parseConnection(value, index) {
   } else if (typeof value.baseUrl !== 'string' || !value.baseUrl.trim()) {
     throw invalid('缺少 baseUrl。');
   }
+  const connection = {
+    id: value.id,
+    model: value.model.trim(),
+    baseUrl: chatgpt ? SIWC_RESOURCE_URL : normalizeBaseUrl(value.baseUrl.trim()),
+    ...(chatgpt ? { authType: 'siwc' } : {}),
+  };
   const speeds = {};
   for (const field of SPEED_FIELDS) {
     if (value[field] === undefined) continue;
-    if (!chatgpt) throw invalid(`的 ${field} 仅适用于 ChatGPT 订阅连接。`);
+    if (!supportsSpeed(connection, field)) throw invalid(`的 ${field} ${speedRestriction(field)}`);
     if (typeof value[field] !== 'boolean') throw invalid(`的 ${field} 需为 true 或 false。`);
     if (value[field]) speeds[field] = true;
   }
@@ -82,6 +89,9 @@ function parseConnection(value, index) {
   if (value.contextTokens !== undefined && !contextTokensOf(value.contextTokens)) {
     throw invalid('的 contextTokens 需为 8000 至 10000000 的整数。');
   }
+  if (value.supportsImages !== undefined && typeof value.supportsImages !== 'boolean') {
+    throw invalid('的 supportsImages 必须是布尔值。');
+  }
   for (const key of ['effortOverride', 'reasoningEfforts']) {
     const efforts = value[key];
     if (efforts !== undefined && (!Array.isArray(efforts) || efforts.some(effort => !REASONING_EFFORTS.includes(effort)) ||
@@ -90,15 +100,13 @@ function parseConnection(value, index) {
     }
   }
   return {
-    id: value.id,
-    model: value.model.trim(),
-    baseUrl: chatgpt ? SIWC_RESOURCE_URL : normalizeBaseUrl(value.baseUrl.trim()),
-    ...(chatgpt ? { authType: 'siwc' } : {}),
+    ...connection,
     ...speeds,
     ...(value.label !== undefined ? { label: value.label.trim() } : {}),
     ...(value.apiKeyEnv !== undefined ? { apiKeyEnv: value.apiKeyEnv } : {}),
     ...(value.wireApi === 'responses' ? { wireApi: 'responses' } : {}),
     ...(value.contextTokens !== undefined ? { contextTokens: contextTokensOf(value.contextTokens) } : {}),
+    ...(value.supportsImages !== undefined ? { supportsImages: value.supportsImages } : {}),
     ...(value.effortOverride !== undefined ? { effortOverride: [...value.effortOverride] } : {}),
     ...(value.reasoningEfforts?.length ? { reasoningEfforts: [...value.reasoningEfforts] } : {}),
   };
@@ -145,22 +153,83 @@ function writeRows(directory, values) {
   }
 }
 
+function readSpeedSettings(directory) {
+  const file = path.join(directory, SPEEDS_FILE);
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); }
+  catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch { throw new Error(`速度配置文件不是有效的 JSON：${file}`); }
+  if (parsed?.version !== 1 || !parsed.connections || typeof parsed.connections !== 'object' || Array.isArray(parsed.connections)) {
+    throw new Error(`速度配置文件格式无效：${file}`);
+  }
+  return parsed.connections;
+}
+
+function writeSpeedSettings(directory, connections) {
+  const file = path.join(directory, SPEEDS_FILE);
+  if (!Object.keys(connections).length) {
+    fs.rmSync(file, { force: true });
+    return;
+  }
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ version: 1, connections }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function speedRestriction(field) {
+  return field === 'fastMode' ? '仅适用于 ChatGPT 订阅或 GPT API 连接。' : '仅适用于 ChatGPT 订阅连接。';
+}
+
 function setCliSpeedMode(directory, id, field, enabled) {
   if (!SPEED_FIELDS.includes(field)) throw new Error('不支持此速度设置。');
   return withCliLock(path.join(directory, CONFIG_FILE), () => {
     const values = readRows(directory);
-    const index = parseRows(values).findIndex(row => row.id === id);
+    const connections = parseRows(values);
+    const index = connections.findIndex(row => row.id === id);
     if (index < 0) throw new Error(`没有 ID 为 ${id} 的连接。`);
+    if (!supportsSpeed(connections[index], field)) throw new Error(`此设置${speedRestriction(field)}`);
     const row = values[index];
-    if (row.auth !== CHATGPT) throw new Error('此设置仅适用于 ChatGPT 订阅连接。');
-    if (enabled) row[field] = true;
-    else delete row[field];
-    writeRows(directory, values);
+    if (row.auth === CHATGPT) {
+      if (enabled) row[field] = true;
+      else delete row[field];
+      writeRows(directory, values);
+      return;
+    }
+    const speeds = readSpeedSettings(directory);
+    const entry = speeds[id] && typeof speeds[id] === 'object' && !Array.isArray(speeds[id]) ? speeds[id] : {};
+    if (enabled) entry[field] = true;
+    else delete entry[field];
+    if (Object.keys(entry).length) speeds[id] = entry;
+    else delete speeds[id];
+    if (row[field] !== undefined) {
+      delete row[field];
+      writeRows(directory, values);
+    }
+    writeSpeedSettings(directory, speeds);
   });
 }
 
-function openCliConnections(directory, env = process.env, { chatgptToken } = {}) {
-  const connections = parseRows(readRows(directory));
+function openCliConnections(directory, env = process.env, { chatgptToken, chatgptCredentials } = {}) {
+  const values = readRows(directory);
+  const speedSettings = readSpeedSettings(directory);
+  const connections = parseRows(values).map((row, index) => {
+    const saved = speedSettings[row.id];
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return row;
+    for (const field of SPEED_FIELDS) {
+      if (values[index][field] === undefined && saved[field] === true && supportsSpeed(row, field)) row[field] = true;
+    }
+    return row;
+  });
   const publicConnection = ({ apiKeyEnv, ...row }) => {
     // The CLI picker folds a model family only by these suffixes; others would show as separate models.
     const efforts = effortsFor(row);
@@ -168,8 +237,9 @@ function openCliConnections(directory, env = process.env, { chatgptToken } = {})
     return shown.length === efforts.length ? { ...row } : { ...row, effortOverride: shown };
   };
   const subscriptionToken = signal => {
-    if (!chatgptToken) throw new Error('ChatGPT 订阅不可用。');
-    return chatgptToken(signal);
+    if (chatgptToken) return chatgptToken(signal);
+    if (chatgptCredentials) return chatgptCredentials(signal).then(item => item.accessToken);
+    throw new Error('ChatGPT 订阅不可用。');
   };
   return {
     listConnections() {
@@ -179,6 +249,15 @@ function openCliConnections(directory, env = process.env, { chatgptToken } = {})
       const row = connections.find(connection => connection.id === id);
       if (!row) throw new Error('该模型连接已移除。');
       if (row.authType === 'siwc') {
+        if (chatgptCredentials) {
+          const { accessToken, accountId, email } = await chatgptCredentials(signal);
+          return {
+            ...publicConnection(row),
+            apiKey: accessToken,
+            ...(accountId ? { siwcAccountId: accountId } : {}),
+            ...(email ? { siwcAccountEmail: email } : {}),
+          };
+        }
         return { ...publicConnection(row), apiKey: await subscriptionToken(signal) };
       }
       const apiKey = row.apiKeyEnv ? env[row.apiKeyEnv] : '';
@@ -192,4 +271,4 @@ function openCliConnections(directory, env = process.env, { chatgptToken } = {})
   };
 }
 
-module.exports = { CHATGPT, configDirectory, initializeCliConfig, openCliConnections, parseRows, readRows, writeRows, setCliSpeedMode };
+module.exports = { CHATGPT, configDirectory, initializeCliConfig, openCliConnections, parseRows, readRows, writeRows, setCliSpeedMode, speedRestriction };

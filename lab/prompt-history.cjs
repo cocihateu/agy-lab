@@ -2,10 +2,12 @@
 
 const { isDeepStrictEqual } = require('node:util');
 const { digest } = require('./prefix-shape.cjs');
-const { orderedJsonObject } = require('./canonical-json.cjs');
+const { orderedJsonValue } = require('./canonical-json.cjs');
+const { upstreamModelParts, plainSystemInstructionText } = require('./provider-wire.cjs');
 
 function paragraphs(instruction) {
-  const text = (instruction?.parts || []).map(part => part.text || '').join('\n\n');
+  const parts = instruction?.parts || [];
+  const text = plainSystemInstructionText(parts) ?? parts.map(part => part.text || '').join('\n\n');
   return text.split(/\n\s*\n/).filter(paragraph => paragraph.trim());
 }
 
@@ -71,20 +73,18 @@ function instructionUpdate({ removed, added }) {
   return sections.join('\n\n');
 }
 
-// Outside plan-mode workflows, adopt a persistent Skills or rules edit on its second request.
-function stableSystem(session, systemInstruction) {
-  const current = paragraphs(systemInstruction);
-  if (session.base && !isDeepStrictEqual(current, session.pending)) {
-    const change = difference(session.base.paragraphs, current);
-    if (change.removed.length + change.added.length <= 0.5 * session.base.paragraphs.length) {
-      const update = instructionUpdate(change);
-      session.pending = update ? current : undefined;
-      return { systemInstruction: session.base.systemInstruction, update };
-    }
-  }
-  session.base = { systemInstruction, paragraphs: current };
-  session.pending = undefined;
-  return { systemInstruction };
+function exceedsParagraphChange(baseParagraphs, currentParagraphs) {
+  if (!baseParagraphs.length) return false;
+  const change = difference(baseParagraphs, currentParagraphs);
+  return change.removed.length + change.added.length > 0.5 * baseParagraphs.length;
+}
+
+function exceedsStableChange(history, length, currentParagraphs) {
+  const last = history.updates.at(-1);
+  const before = last?.after === length
+    ? (history.updates.at(-2) ?? history.initial)
+    : (last ?? history.initial);
+  return exceedsParagraphChange(before.current.paragraphs, currentParagraphs);
 }
 
 function availabilityUpdate(unavailable) {
@@ -100,25 +100,39 @@ function planOpening(instruction) {
   return { ...instruction, parts: [...(instruction?.parts || []), { text }] };
 }
 
-function orderedToolPart(part) {
-  if (part.functionCall) {
-    const { functionCall } = part;
-    return { ...part, functionCall: { ...functionCall, args: orderedJsonObject(functionCall.args) } };
-  }
-  if (part.functionResponse) {
-    const { functionResponse } = part;
-    return { ...part, functionResponse: { ...functionResponse, response: orderedJsonObject(functionResponse.response) } };
-  }
-  return part;
+function orderedKeys(value, mapValue) {
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, mapValue(key, value[key])]));
 }
 
-// Checkpoint the actual order-dependent parts of the history, matching the subscription
-// formatter's treatment of tool objects. Arrays, plain text and reasoning states keep their order.
-function historyKey(contents, length, normalizeToolJson) {
-  const prefix = contents.slice(0, length);
-  return digest(normalizeToolJson
-    ? prefix.map(item => ({ ...item, parts: item.parts?.map(orderedToolPart) }))
-    : prefix);
+function canonicalPart(part, ignorePlainThoughts) {
+  if (!ignorePlainThoughts && part.functionCall && Object.hasOwn(part, 'thoughtSignature')) {
+    const { thoughtSignature: _ignored, ...rest } = part;
+    return orderedJsonValue(rest);
+  }
+  if (part.functionResponse && Array.isArray(part.functionResponse.response)) {
+    return orderedKeys(part, (key, value) => key !== 'functionResponse'
+      ? orderedJsonValue(value)
+      : orderedKeys(value, (field, item) => field === 'response' ? item : orderedJsonValue(item)));
+  }
+  return orderedJsonValue(part);
+}
+
+function canonicalItem(item, ignorePlainThoughts) {
+  // Keep the host's content boundaries for instruction updates; use the same model-part
+  // filtering as provider-wire so hidden thoughts cannot alter tool batching and leave hashes stale.
+  const parts = item.parts ? upstreamModelParts(item, ignorePlainThoughts) : undefined;
+  return orderedKeys(item, (key, value) =>
+    key === 'parts' ? parts?.map(part => canonicalPart(part, ignorePlainThoughts)) : orderedJsonValue(value));
+}
+
+function contentHashes(contents, ignorePlainThoughts = false) {
+  return contents.map(item => digest(canonicalItem(item, ignorePlainThoughts)));
+}
+
+function commonPrefixLength(previous, current) {
+  let index = 0;
+  while (index < previous.length && index < current.length && previous[index] === current[index]) index++;
+  return index;
 }
 
 function continues(mark, length, keyAt) {
@@ -162,33 +176,99 @@ function recordUpdate(history, length, keyAt, current) {
   history.updates.push({ after: length, text, mark, current });
 }
 
-function prepareInstructions(session, request, { planTools, unavailable, normalizeToolJson }) {
+function statelessInstructions(systemInstruction, unavailable) {
+  if (!unavailable.length) return { systemInstruction };
+  const parts = [...(systemInstruction?.parts || []), { text: '\n\n' + availabilityUpdate(unavailable) }];
+  return { systemInstruction: { ...systemInstruction, parts } };
+}
+
+function prepareCheckpoint(session, systemInstruction, length, keyAt, current, matchedPrefixCount) {
+  // Checkpoint compaction is a one-off call against the warm history. Never mutate session state
+  // so a cancelled or retried checkpoint leaves the active conversation prefix intact.
+  const working = {
+    opening: session.history.opening,
+    initial: session.history.initial,
+    updates: [...session.history.updates],
+  };
+  let stabilityResetReason;
+  if (!continues(working.updates.at(-1)?.mark ?? working.initial.mark, length, keyAt)
+      && !rewind(working, length, keyAt)) {
+    const matched = matchedPrefixCount ?? 0;
+    const kept = working.updates.filter(update => update.after <= matched);
+    const baseline = kept.at(-1) ?? working.initial;
+    if (!matched && exceedsParagraphChange(baseline.current.paragraphs, current.paragraphs)) {
+      return {
+        ...statelessInstructions(systemInstruction, current.unavailable),
+        diagnostics: { contentsCount: length, matchedPrefixCount, stabilityResetReason: 'checkpoint_reset' },
+      };
+    }
+    working.updates = kept;
+    stabilityResetReason = 'checkpoint_partial';
+  }
+  recordUpdate(working, length, keyAt, current);
+  const historyUpdates = working.updates.map(({ after, text }) => ({ after, text }));
+  return {
+    systemInstruction: working.opening,
+    historyUpdates,
+    diagnostics: {
+      contentsCount: length,
+      ...(matchedPrefixCount !== undefined ? { matchedPrefixCount } : {}),
+      ...(stabilityResetReason ? { stabilityResetReason } : {}),
+    },
+  };
+}
+
+function prepareInstructions(session, request, {
+  planTools, unavailableFor, ignorePlainThoughts = false, isCheckpoint, hashes,
+}) {
   const { systemInstruction, contents = [] } = request;
-  if (!session) {
-    if (!unavailable.length) return { systemInstruction };
-    const parts = [...(systemInstruction?.parts || []), { text: '\n\n' + availabilityUpdate(unavailable) }];
-    return { systemInstruction: { ...systemInstruction, parts } };
-  }
   const length = contents.length;
-  const keyAt = size => historyKey(contents, size, normalizeToolJson);
-  let history = session.history;
-  if (history && !continues(history.updates.at(-1)?.mark ?? history.initial.mark, length, keyAt)) {
-    if (!rewind(history, length, keyAt)) history = session.history = undefined;
-    session.base = undefined;
-    session.pending = undefined;
+  if (!session) {
+    return {
+      ...statelessInstructions(systemInstruction, unavailableFor(false)),
+      diagnostics: { contentsCount: length },
+    };
   }
-  const stable = planTools ? { systemInstruction } : stableSystem(session, systemInstruction);
-  if (!planTools && !unavailable.length && !history) return stable;
-  const current = { paragraphs: planTools ? paragraphs(systemInstruction) : [], unavailable };
+  hashes ??= contentHashes(contents, ignorePlainThoughts);
+  const matchedPrefixCount = session.lastHashes ? commonPrefixLength(session.lastHashes, hashes) : undefined;
+  const keyAt = size => digest(hashes.slice(0, size));
+  const current = { paragraphs: paragraphs(systemInstruction) };
+  if (isCheckpoint && session.history) {
+    current.unavailable = unavailableFor(true);
+    return prepareCheckpoint(session, systemInstruction, length, keyAt, current, matchedPrefixCount);
+  }
+  let history = session.history;
+  let stabilityResetReason;
+  if (history && !continues(history.updates.at(-1)?.mark ?? history.initial.mark, length, keyAt)) {
+    if (!rewind(history, length, keyAt)) {
+      history = session.history = undefined;
+      stabilityResetReason = 'rewind_failed';
+    }
+  }
+  if (history && !planTools && exceedsStableChange(history, length, current.paragraphs)) {
+    history = session.history = undefined;
+    stabilityResetReason = 'large_system_change';
+  }
+  current.unavailable = unavailableFor(Boolean(history));
   if (!history) {
     history = session.history = {
-      opening: planTools ? planOpening(systemInstruction) : undefined, updates: [],
+      opening: planTools ? planOpening(systemInstruction) : systemInstruction,
+      updates: [],
       initial: { mark: { length, key: keyAt(length) }, current: { paragraphs: current.paragraphs, unavailable: [] } },
     };
   }
   recordUpdate(history, length, keyAt, current);
+  session.lastHashes = hashes;
   const historyUpdates = history.updates.map(({ after, text }) => ({ after, text }));
-  return { ...stable, systemInstruction: planTools ? history.opening : stable.systemInstruction, historyUpdates };
+  return {
+    systemInstruction: history.opening,
+    historyUpdates,
+    diagnostics: {
+      contentsCount: length,
+      ...(matchedPrefixCount !== undefined ? { matchedPrefixCount } : {}),
+      ...(stabilityResetReason ? { stabilityResetReason } : {}),
+    },
+  };
 }
 
-module.exports = { prepareInstructions };
+module.exports = { contentHashes, commonPrefixLength, prepareInstructions };

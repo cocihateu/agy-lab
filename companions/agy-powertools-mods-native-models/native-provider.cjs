@@ -18,6 +18,7 @@ function activate(api) {
     slotTable: new SlotTable(path.join(api.dataDir, 'native-model-slots.json')),
     signatures: new SignatureStore(path.join(api.dataDir, 'native-signatures.json')),
     stability: new PromptStability(path.join(api.dataDir, 'native-tool-catalog.json')),
+    includeOrchestratorExec: true,
   });
   api.registerNativeModelProvider({ extendCatalogue: route.rewriteCatalogue, generate: route.handle });
   api.registerSettingsPanel({

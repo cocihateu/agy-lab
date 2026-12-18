@@ -175,6 +175,17 @@ function messagesFor(request, historyUpdates = [], updateRole = 'user', stringif
   return messages;
 }
 
+function toolParametersFor(declaration) {
+  const raw = declaration.parametersJsonSchema ?? (
+    declaration.parameters == null ? { type: 'object', properties: {} } : schemaForOpenAI(declaration.parameters)
+  );
+  // OpenAI-compatible gateways (including Gemini) require top-level object tool schemas to include `properties`.
+  if (isPlainObject(raw) && raw.type === 'object' && !isPlainObject(raw.properties)) {
+    return { ...raw, properties: {} };
+  }
+  return raw;
+}
+
 function toolsFor(request) {
   const declarations = [];
   for (const group of request.tools || []) {
@@ -188,10 +199,7 @@ function toolsFor(request) {
         function: {
           name: declaration.name,
           ...(declaration.description ? { description: declaration.description } : {}),
-          // 标准 JSON Schema 优先原样保留，仅对 Gemini 旧版 parameters 执行兼容转换。
-          parameters: declaration.parametersJsonSchema ?? (
-            declaration.parameters == null ? { type: 'object', properties: {} } : schemaForOpenAI(declaration.parameters)
-          ),
+          parameters: toolParametersFor(declaration),
         },
       });
     }
@@ -337,7 +345,7 @@ function isUnsupportedForcedToolChoiceError(status, error) {
 function withoutForcedToolChoice(payload) {
   if (!payload || typeof payload !== 'object') return null;
   const choice = payload.tool_choice;
-  if (choice === 'required') {
+  if (choice === 'required' || choice?.type === 'any') {
     const { tool_choice, ...fallback } = payload;
     return fallback;
   }
@@ -351,7 +359,7 @@ function withoutForcedToolChoice(payload) {
     return fallback;
   }
   const name = choice?.name ?? choice?.function?.name;
-  if (choice?.type === 'function' && name) {
+  if ((choice?.type === 'function' || choice?.type === 'tool') && name) {
     const { tool_choice, ...fallback } = payload;
     if (Array.isArray(payload.tools)) {
       const tools = payload.tools.filter(tool => (tool.name ?? tool.function?.name) === name);

@@ -1,0 +1,556 @@
+// Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const {
+  normalizeBaseUrl,
+  toolsFor,
+  responseFrames,
+  responseChunk,
+  httpError,
+  postStream,
+  clientHeaders,
+  isUnsupportedForcedToolChoiceError,
+  withoutForcedToolChoice,
+} = require('./provider-wire.cjs');
+const { consumeProviderStream, withProviderDetails } = require('./model-provider-error.cjs');
+const { usageTracker } = require('./provider-usage.cjs');
+
+const SIGNATURE_PREFIX = 'agy-anthropic-thinking-v1:';
+const ANTHROPIC_ORIGIN = 'https://api.anthropic.com';
+const ANTHROPIC_VERSION = '2023-06-01';
+const DEFAULT_MAX_TOKENS = 16384;
+
+function anthropicUrl(baseUrl) {
+  const base = normalizeBaseUrl(baseUrl);
+  return base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isSignedThinkingBlock(block) {
+  if (!block || typeof block !== 'object') return false;
+  if (block.type === 'thinking') {
+    return typeof block.thinking === 'string' && typeof block.signature === 'string' && block.signature.length > 0;
+  }
+  if (block.type === 'redacted_thinking') {
+    return typeof block.data === 'string' && block.data.length > 0;
+  }
+  return false;
+}
+
+function signatureFor(blocks, callId) {
+  const signed = (blocks || []).filter(isSignedThinkingBlock);
+  const id = typeof callId === 'string' && callId ? callId : undefined;
+  if (!signed.length && !id) return undefined;
+  return Buffer.from(SIGNATURE_PREFIX + JSON.stringify({ blocks: signed, ...(id ? { callId: id } : {}) })).toString('base64');
+}
+
+function signatureFrom(signature) {
+  if (!signature || typeof signature !== 'string') return undefined;
+  let decoded;
+  try {
+    decoded = Buffer.from(signature, 'base64').toString('utf8');
+  } catch {
+    return undefined;
+  }
+  if (!decoded.startsWith(SIGNATURE_PREFIX)) return undefined;
+  let parsed;
+  try {
+    parsed = JSON.parse(decoded.slice(SIGNATURE_PREFIX.length));
+  } catch {
+    throw new Error('The conversation contains invalid Anthropic thinking signature');
+  }
+  if (Array.isArray(parsed)) {
+    if (!parsed.length || !parsed.every(isSignedThinkingBlock)) {
+      throw new Error('The conversation contains invalid Anthropic thinking signature');
+    }
+    return { blocks: parsed, callId: undefined };
+  }
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.blocks) || !parsed.blocks.every(isSignedThinkingBlock)) {
+    throw new Error('The conversation contains invalid Anthropic thinking signature');
+  }
+  if (parsed.callId !== undefined && (typeof parsed.callId !== 'string' || !parsed.callId)) {
+    throw new Error('The conversation contains invalid Anthropic thinking signature');
+  }
+  if (!parsed.blocks.length && !parsed.callId) {
+    throw new Error('The conversation contains invalid Anthropic thinking signature');
+  }
+  return { blocks: parsed.blocks, callId: parsed.callId };
+}
+
+function isGeminiModel(model) {
+  return typeof model === 'string' && /(?:^|[/:-])gemini(?:[/:-]|\d|$)/i.test(model);
+}
+
+// Gemini requires thought_signature on every functionCall in the current active user turn,
+// while anycc's anthropic-genai-bridge rejects foreign or placeholder signatures. Sealing
+// the last unsigned tool loop with a synthetic assistant/user boundary moves those foreign
+// calls into past turns while keeping subsequent bridge-signed calls intact.
+function sealUnsignedGeminiToolTurns(messages) {
+  let lastRealUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'user' && Array.isArray(m.content) && m.content.length > 0 &&
+        m.content.every((b) => b.type !== 'tool_result')) {
+      lastRealUserIndex = i;
+      break;
+    }
+  }
+  let lastUnsignedToolIndex = -1;
+  for (let i = messages.length - 1; i > lastRealUserIndex; i--) {
+    const m = messages[i];
+    if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
+    const hasToolUse = m.content.some((b) => b.type === 'tool_use');
+    const hasSignature = m.content.some((b) =>
+      (b.type === 'thinking' && typeof b.signature === 'string' && b.signature.length > 0) ||
+      (b.type === 'redacted_thinking' && typeof b.data === 'string' && b.data.length > 0));
+    if (hasToolUse && !hasSignature) {
+      lastUnsignedToolIndex = i;
+      break;
+    }
+  }
+  if (lastUnsignedToolIndex < 0) return messages;
+  const k = lastUnsignedToolIndex + 1;
+  if (k >= messages.length || messages[k].role !== 'user' || !Array.isArray(messages[k].content)) return messages;
+  const toolResults = messages[k].content.filter((b) => b.type === 'tool_result');
+  if (!toolResults.length) return messages;
+  const trailingUser = messages[k].content.filter((b) => b.type !== 'tool_result');
+  return [
+    ...messages.slice(0, k),
+    { role: 'user', content: toolResults },
+    { role: 'assistant', content: [{ type: 'text', text: 'Understood.' }] },
+    { role: 'user', content: trailingUser.length ? trailingUser : [{ type: 'text', text: 'Proceed according to the tool results above.' }] },
+    ...messages.slice(k + 1),
+  ];
+}
+
+function anthropicBlocks(parts) {
+  const blocks = [];
+  for (const part of parts) {
+    if (typeof part.text === 'string') {
+      if (part.text) blocks.push({ type: 'text', text: part.text });
+      continue;
+    }
+    if (part.inlineData?.mimeType?.startsWith('image/') && typeof part.inlineData.data === 'string') {
+      blocks.push({
+        type: 'image',
+        source: { type: 'base64', media_type: part.inlineData.mimeType, data: part.inlineData.data },
+      });
+      continue;
+    }
+    throw new Error('The selected provider does not support this message attachment');
+  }
+  return blocks;
+}
+
+function systemTextFor(request) {
+  const parts = request.systemInstruction?.parts;
+  if (!parts?.length) return undefined;
+  const text = [];
+  for (const part of parts) {
+    if (typeof part.text !== 'string') throw new Error('System instructions must contain text');
+    if (part.text) text.push(part.text);
+  }
+  const combined = text.join('');
+  return combined || undefined;
+}
+
+function messagesForAnthropic(request, historyUpdates = [], systemUpdate, { sealUnsignedGeminiTurns = false } = {}) {
+  const messages = [];
+  const pendingCalls = [];
+  const pendingUserBlocks = [];
+  let callNumber = 0;
+
+  function pushMessage(role, blocks) {
+    if (!blocks.length) return;
+    const last = messages.at(-1);
+    if (last && last.role === role) {
+      last.content.push(...blocks);
+    } else {
+      messages.push({ role, content: [...blocks] });
+    }
+  }
+
+  function addToolResult(result) {
+    const position = pendingCalls.findIndex((call) =>
+      result.id ? (call.incomingId === result.id || call.wireId === result.id) : call.name === result.name);
+    if (position < 0) throw new Error('A tool result has no matching call in the conversation');
+    const [call] = pendingCalls.splice(position, 1);
+    const value = result.response;
+    const content = typeof value === 'string' ? value : JSON.stringify(value ?? {});
+    pushMessage('user', [{ type: 'tool_result', tool_use_id: call.wireId, content }]);
+    if (result.parts?.length) pendingUserBlocks.push(...anthropicBlocks(result.parts));
+  }
+
+  function flushUserBlocks() {
+    if (pendingCalls.length || !pendingUserBlocks.length) return;
+    pushMessage('user', pendingUserBlocks.splice(0));
+  }
+
+  const contents = request.contents || [];
+  let nextUpdate = 0;
+  for (let index = 0; index <= contents.length; index++) {
+    const update = historyUpdates[nextUpdate];
+    if (update?.after === index) {
+      if (update.text) pushMessage('user', [{ type: 'text', text: update.text }]);
+      nextUpdate++;
+    }
+    if (index === contents.length) break;
+    const item = contents[index];
+    if (item.role && item.role !== 'user' && item.role !== 'model') {
+      throw new Error(`Unsupported message role: ${item.role}`);
+    }
+    const parts = [];
+    for (const part of item.parts || []) {
+      if (part.functionResponse) addToolResult(part.functionResponse);
+      else parts.push(part);
+    }
+    if (item.role === 'model') {
+      flushUserBlocks();
+      if (!parts.length) continue;
+      if (pendingCalls.length) throw new Error('The conversation has unfinished tool results');
+      const leadThinking = [];
+      const bodyBlocks = [];
+      let sawCall = false;
+      for (const part of parts) {
+        if (part.functionCall) {
+          const { name, args, id } = part.functionCall;
+          if (!name) throw new Error('A tool call in the conversation has no name');
+          const incomingId = id || `call_history_${++callNumber}`;
+          const meta = signatureFrom(part.thoughtSignature);
+          const wireId = meta?.callId || incomingId;
+          const thinking = meta?.blocks;
+          if (thinking?.length) {
+            if (!sawCall) leadThinking.push(...thinking);
+            else bodyBlocks.push(...thinking);
+          }
+          sawCall = true;
+          bodyBlocks.push({
+            type: 'tool_use',
+            id: wireId,
+            name,
+            input: isPlainObject(args) ? args : {},
+          });
+          pendingCalls.push({ incomingId, wireId, name });
+        } else if (part.thought && typeof part.text === 'string') {
+          // Unsigned thinking blocks are rejected by Anthropic Messages API.
+        } else if ((part.thought || typeof part.thoughtSignature === 'string') &&
+                   Object.keys(part).every((key) => key === 'thought' || key === 'thoughtSignature')) {
+          // Standalone thought/thoughtSignature markers have no Anthropic representation.
+        } else {
+          bodyBlocks.push(...anthropicBlocks([part]));
+        }
+      }
+      pushMessage('assistant', [...leadThinking, ...bodyBlocks]);
+      continue;
+    }
+    pendingUserBlocks.push(...anthropicBlocks(parts));
+    flushUserBlocks();
+  }
+  if (pendingCalls.length) throw new Error('The conversation has unfinished tool results');
+  if (systemUpdate) pushMessage('user', [{ type: 'text', text: systemUpdate }]);
+  return sealUnsignedGeminiTurns ? sealUnsignedGeminiToolTurns(messages) : messages;
+}
+
+function requestFor(connection, request, reasoningEffort, cache = {}) {
+  if (!connection?.model || typeof connection.model !== 'string') throw new Error('A model name is required');
+  const config = request.generationConfig || {};
+  if (config.responseMimeType && config.responseMimeType !== 'text/plain') {
+    throw new Error('The selected provider does not support this response format');
+  }
+  const messages = messagesForAnthropic(request, cache.historyUpdates, cache.systemUpdate, {
+    sealUnsignedGeminiTurns: isGeminiModel(connection.model),
+  });
+  const payload = {
+    model: connection.model,
+    max_tokens: config.maxOutputTokens ?? DEFAULT_MAX_TOKENS,
+    messages,
+    stream: true,
+  };
+  const system = systemTextFor(request);
+  if (system) payload.system = system;
+  if (config.temperature != null) payload.temperature = config.temperature;
+  if (config.topP != null) payload.top_p = config.topP;
+  if (config.stopSequences?.length) payload.stop_sequences = config.stopSequences;
+  if (reasoningEffort !== undefined && reasoningEffort !== 'none') {
+    payload.output_config = { effort: reasoningEffort };
+  }
+
+  let tools = toolsFor(request).map(({ function: fn }) => ({
+    name: fn.name,
+    ...(fn.description ? { description: fn.description } : {}),
+    input_schema: fn.parameters,
+  }));
+  const calling = request.toolConfig?.functionCallingConfig;
+  if (calling?.allowedFunctionNames?.length) {
+    tools = tools.filter((tool) => calling.allowedFunctionNames.includes(tool.name));
+    if (!tools.length) throw new Error('No requested tool is available for this model');
+  }
+  if (tools.length) payload.tools = tools;
+  if (calling?.mode === 'ANY') {
+    if (!tools.length) throw new Error('No requested tool is available for this model');
+    payload.tool_choice = tools.length === 1 ? { type: 'tool', name: tools[0].name } : { type: 'any' };
+  } else if (calling?.mode === 'NONE') {
+    if (tools.length) payload.tool_choice = { type: 'none' };
+  } else if (calling?.mode && calling.mode !== 'AUTO') {
+    throw new Error(`Unsupported tool calling mode: ${calling.mode}`);
+  }
+  return payload;
+}
+
+function finishReasonFor(reason, hasOutput) {
+  if (reason === 'end_turn' || reason === 'stop_sequence' || reason === 'tool_use' || reason === 'pause_turn') {
+    return 'STOP';
+  }
+  if (reason === 'max_tokens') return 'MAX_TOKENS';
+  if (reason === 'refusal') return 'SAFETY';
+  if (!reason && hasOutput) return 'STOP';
+  throw new Error(`Unsupported model finish reason: ${reason}`);
+}
+
+function parseToolInput(rawJson, initialInput, name) {
+  const trimmed = (rawJson || '').trim();
+  let args;
+  if (!trimmed) {
+    args = initialInput ?? {};
+  } else {
+    try {
+      args = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`The model returned invalid arguments for tool ${name}`);
+    }
+  }
+  if (!isPlainObject(args)) {
+    throw new Error(`The model returned non-object arguments for tool ${name}`);
+  }
+  return args;
+}
+
+function buildToolPart(id, name, args, pendingThinking) {
+  if (!name) throw new Error('The model returned a tool call without a name');
+  const callId = id || `call_${randomUUID()}`;
+  const part = { functionCall: { id: callId, name, args } };
+  const sig = signatureFor(pendingThinking, callId);
+  if (pendingThinking.length) pendingThinking.length = 0;
+  if (sig) part.thoughtSignature = sig;
+  return part;
+}
+
+async function emitWholeMessage(message, onChunk, observeUsage) {
+  const usage = observeUsage(message.usage);
+  const pendingThinking = [];
+  const toolParts = [];
+  let hasOutput = false;
+  for (const block of message.content || []) {
+    if (block.type === 'thinking') {
+      if (typeof block.thinking === 'string' && block.thinking) {
+        hasOutput = true;
+        await onChunk(responseChunk([{ text: block.thinking, thought: true }]));
+      }
+      if (typeof block.signature === 'string' && block.signature) {
+        pendingThinking.push({
+          type: 'thinking',
+          thinking: typeof block.thinking === 'string' ? block.thinking : '',
+          signature: block.signature,
+        });
+      }
+    } else if (block.type === 'redacted_thinking') {
+      if (typeof block.data === 'string' && block.data) {
+        pendingThinking.push({ type: 'redacted_thinking', data: block.data });
+      }
+    } else if (block.type === 'text') {
+      if (typeof block.text === 'string' && block.text) {
+        hasOutput = true;
+        await onChunk(responseChunk([{ text: block.text }]));
+      }
+    } else if (block.type === 'tool_use') {
+      hasOutput = true;
+      const args = isPlainObject(block.input) ? block.input : parseToolInput('', block.input, block.name);
+      toolParts.push(buildToolPart(block.id, block.name, args, pendingThinking));
+    }
+  }
+  const finishReason = finishReasonFor(message.stop_reason, hasOutput);
+  await onChunk(responseChunk(finishReason === 'STOP' ? toolParts : [], finishReason));
+  if (usage) await onChunk({ usageMetadata: usage.metadata });
+  return { cacheWriteTokens: usage?.cacheWriteTokens };
+}
+
+async function readAnthropic(response, onChunk, onUsage, apiKey) {
+  const blocks = new Map();
+  const pendingThinking = [];
+  const toolParts = [];
+  const observeUsage = usageTracker(onUsage);
+  let latestUsage;
+  let stopReason;
+  let hasOutput = false;
+  let finished = false;
+
+  for await (const frame of responseFrames(response)) {
+    if (frame.format === 'SSE' && frame.data === '[DONE]') break;
+    let event;
+    try {
+      event = JSON.parse(frame.data);
+    } catch {
+      throw new Error(frame.format === 'JSON'
+        ? 'The model provider returned invalid JSON'
+        : 'The model provider returned invalid stream data');
+    }
+    if (frame.format === 'JSON') {
+      if (event.error || event.type === 'error') {
+        throw withProviderDetails(new Error('The model provider reported a stream error'), response, event, apiKey);
+      }
+      if (event.type === 'message') {
+        return await emitWholeMessage(event, onChunk, observeUsage);
+      }
+      throw new Error('The model provider returned an unsupported Anthropic response');
+    }
+
+    const type = event.type ?? frame.event ?? (event.error ? 'error' : undefined);
+    if (type === 'ping') continue;
+    if (type === 'error' || event.error) {
+      throw withProviderDetails(new Error('The model provider reported a stream error'), response, event, apiKey);
+    }
+    if (type === 'message_start') {
+      latestUsage = observeUsage(event.message?.usage) ?? latestUsage;
+      continue;
+    }
+    if (type === 'content_block_start') {
+      const index = event.index;
+      const cb = event.content_block || {};
+      const state = {
+        type: cb.type,
+        thinking: typeof cb.thinking === 'string' ? cb.thinking : '',
+        signature: typeof cb.signature === 'string' ? cb.signature : '',
+        data: typeof cb.data === 'string' ? cb.data : '',
+        id: cb.id || '',
+        name: cb.name || '',
+        initialInput: cb.input,
+        inputJson: '',
+      };
+      if (Number.isInteger(index)) blocks.set(index, state);
+      if (state.type === 'thinking' && state.thinking) {
+        hasOutput = true;
+        await onChunk(responseChunk([{ text: state.thinking, thought: true }]));
+      } else if (state.type === 'text' && typeof cb.text === 'string' && cb.text) {
+        hasOutput = true;
+        await onChunk(responseChunk([{ text: cb.text }]));
+      }
+      continue;
+    }
+    if (type === 'content_block_delta') {
+      const state = blocks.get(event.index);
+      const delta = event.delta || {};
+      if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+        if (state) state.thinking += delta.thinking;
+        if (delta.thinking) {
+          hasOutput = true;
+          await onChunk(responseChunk([{ text: delta.thinking, thought: true }]));
+        }
+      } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+        if (state) state.signature += delta.signature;
+      } else if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+        if (delta.text) {
+          hasOutput = true;
+          await onChunk(responseChunk([{ text: delta.text }]));
+        }
+      } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+        if (state) state.inputJson += delta.partial_json;
+      }
+      continue;
+    }
+    if (type === 'content_block_stop') {
+      const state = blocks.get(event.index);
+      if (!state) continue;
+      if (state.type === 'thinking') {
+        if (state.signature) {
+          pendingThinking.push({ type: 'thinking', thinking: state.thinking, signature: state.signature });
+        }
+      } else if (state.type === 'redacted_thinking') {
+        if (state.data) {
+          pendingThinking.push({ type: 'redacted_thinking', data: state.data });
+        }
+      } else if (state.type === 'tool_use') {
+        hasOutput = true;
+        const args = parseToolInput(state.inputJson, state.initialInput, state.name);
+        toolParts.push(buildToolPart(state.id, state.name, args, pendingThinking));
+      }
+      continue;
+    }
+    if (type === 'message_delta') {
+      latestUsage = observeUsage(event.usage) ?? latestUsage;
+      if (event.delta?.stop_reason) stopReason = event.delta.stop_reason;
+      continue;
+    }
+    if (type === 'message_stop') {
+      if (finished) throw new Error('The model returned multiple finish events');
+      const finishReason = finishReasonFor(stopReason, hasOutput || toolParts.length > 0);
+      await onChunk(responseChunk(finishReason === 'STOP' ? toolParts : [], finishReason));
+      if (latestUsage) await onChunk({ usageMetadata: latestUsage.metadata });
+      finished = true;
+      return { cacheWriteTokens: latestUsage?.cacheWriteTokens };
+    }
+  }
+  if (!finished) throw new Error('The model stream ended before a finish event');
+  return { cacheWriteTokens: latestUsage?.cacheWriteTokens };
+}
+
+async function generateAnthropic({ connection, request, signal, onChunk, onPost, onUsage, reasoningEffort, cache }) {
+  const url = anthropicUrl(connection?.baseUrl);
+  const payload = requestFor(connection, request, reasoningEffort, cache);
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    'anthropic-version': ANTHROPIC_VERSION,
+    ...clientHeaders(connection, cache?.session),
+  };
+  if (connection.apiKey) {
+    headers['x-api-key'] = connection.apiKey;
+    if (new URL(url).origin !== ANTHROPIC_ORIGIN) {
+      headers.authorization = `Bearer ${connection.apiKey}`;
+    }
+  }
+  let emitted = false;
+  let lastStatus = 0;
+  async function attempt(bodyPayload, handleChunk) {
+    const response = await postStream(url, {
+      method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
+    }, { onPost });
+    lastStatus = response.status;
+    if (!response.ok) throw await httpError(response, connection.apiKey);
+    try {
+      return await consumeProviderStream(response, signal, connection.apiKey,
+        () => readAnthropic(response, handleChunk, onUsage, connection.apiKey));
+    } catch (error) {
+      await Promise.resolve().then(() => response.body?.cancel?.()).catch(() => {});
+      throw error;
+    }
+  }
+  try {
+    return await attempt(payload, (chunk) => {
+      emitted = true;
+      return onChunk(chunk);
+    });
+  } catch (error) {
+    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus, error)
+      ? withoutForcedToolChoice(payload) : null;
+    if (!fallback) throw error;
+    return await attempt(fallback, onChunk);
+  }
+}
+
+module.exports = {
+  anthropicUrl,
+  generateAnthropic,
+  isGeminiModel,
+  messagesForAnthropic,
+  readAnthropic,
+  requestFor,
+  sealUnsignedGeminiToolTurns,
+  signatureFor,
+  signatureFrom,
+};

@@ -4,6 +4,33 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { generate, requestFor } = require('../lab/provider.cjs');
+const { mockUpstream } = require('./helpers/upstream-http.cjs');
+
+test('requests API Fast in Chat Completions without changing headers or Standard', async context => {
+  const request = { contents: [{ role: 'user', parts: [{ text: 'Hello' }] }] };
+  const cases = [
+    ['https://api.openai.com/v1', 'gpt-5.4', 'fast', 'priority'],
+    ['https://proxy.example/v1', 'openai/gpt-6.2-sol', 'fast', 'priority'],
+    ['https://proxy.example/v1', 'openai/gpt-6.2-sol', undefined, undefined],
+    ['https://proxy.example/v1', 'glm-5.3', 'fast', undefined],
+  ];
+  const sent = [];
+  mockUpstream(context, (url, init) => {
+    sent.push([url, JSON.parse(init.body), init.headers]);
+    const chunk = { ...streamEvent({ content: 'OK' }, 'stop'), service_tier: 'priority' };
+    return new Response(`data: ${JSON.stringify(chunk)}\n\n`);
+  });
+  for (const [baseUrl, model, serviceTier, expected] of cases) {
+    const outcome = await generate({ connection: { baseUrl, model, fastMode: true }, request, serviceTier, onChunk() {} });
+    const [url, body, headers] = sent.at(-1);
+    assert.equal(url, `${baseUrl}/chat/completions`);
+    assert.equal(Object.hasOwn(body, 'service_tier'), expected !== undefined);
+    assert.equal(body.service_tier, expected);
+    assert.deepEqual(Object.keys(headers).sort(), ['accept', 'accept-encoding', 'content-length', 'content-type', 'user-agent']);
+    assert.equal(headers['user-agent'], 'agy-lab');
+    assert.equal(outcome.serviceTier, 'priority');
+  }
+});
 
 async function serverFor(handler, context) {
   const server = http.createServer(handler);
@@ -156,6 +183,28 @@ test('rejects invalid tool arguments and an unfinished stream', async (context) 
   await assert.rejects(generate(options), /before a finish event/);
 });
 
+test('rejects whitespace and reasoning-only completions without losing trailing usage', async context => {
+  const baseUrl = await serverFor((request, response) => {
+    request.resume();
+    sendEvents(response, [
+      streamEvent({ reasoning_content: 'internal reasoning' }),
+      streamEvent({ content: ' \t\n' }, 'stop'),
+      { choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } },
+      '[DONE]',
+    ]);
+  }, context);
+  const chunks = [];
+  let usage;
+  await assert.rejects(generate({ connection: { baseUrl, model: 'test' }, request: { contents: [] },
+    onChunk: chunk => chunks.push(chunk), onUsage: report => { usage = report; },
+  }), { code: 'MODEL_OUTPUT_EMPTY', message: /no text or tool calls/ });
+  assert.deepEqual(chunks.flatMap(chunk => chunk.candidates[0].content.parts), [
+    { text: 'internal reasoning', thought: true }, { text: ' \t\n' },
+  ]);
+  assert.equal(chunks.some(chunk => chunk.candidates[0].finishReason), false);
+  assert.equal(usage.outputTokenCount, 5);
+});
+
 test('reports truncation and filtering with usage even when tool arguments are incomplete', async context => {
   const reasons = ['length', 'content_filter'];
   const baseUrl = await serverFor((request, response) => {
@@ -246,13 +295,76 @@ test('accepts unencrypted endpoints only on this machine or a private network', 
   assert.equal(normalizeBaseUrl('https://example.com/v1'), 'https://example.com/v1');
 });
 
-test('sends a prompt cache key only to OpenAI chat completions', async () => {
+test('sends prompt_cache_key only to OpenAI chat and cache_control only to OpenRouter Claude', async () => {
   const { requestFor } = require('../lab/provider.cjs');
   const request = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] };
   const official = requestFor({ model: 'm', baseUrl: 'https://api.openai.com/v1' }, request, undefined, { key: 'k' });
   const compatible = requestFor({ model: 'm', baseUrl: 'https://example.test/v1' }, request, undefined, { key: 'k' });
+  const openrouterClaude = requestFor({ model: 'anthropic/claude-4.5-sonnet', baseUrl: 'https://openrouter.ai/api/v1' }, request, undefined, { key: 'k' });
+  const openrouterOther = requestFor({ model: 'openai/gpt-5.4', baseUrl: 'https://openrouter.ai/api/v1' }, request, undefined, { key: 'k' });
+  const otherClaude = requestFor({ model: 'claude-4.5-sonnet', baseUrl: 'https://example.test/v1' }, request, undefined, { key: 'k' });
   assert.equal(official.prompt_cache_key, 'k');
   assert.equal(compatible.prompt_cache_key, undefined);
+  assert.deepEqual(openrouterClaude.cache_control, { type: 'ephemeral' });
+  assert.equal(openrouterClaude.prompt_cache_key, undefined);
+  assert.equal(openrouterOther.cache_control, undefined);
+  assert.equal(otherClaude.cache_control, undefined);
+});
+
+test('reads Anthropic-style cache_read_input_tokens and cache_creation_input_tokens from usage', () => {
+  const { usageTracker } = require('../lab/provider-usage.cjs');
+  let reported, written;
+  const track = usageTracker((counts, cacheWrite) => {
+    reported = counts;
+    written = cacheWrite;
+  });
+  track({ prompt_tokens: 200, completion_tokens: 10, cache_read_input_tokens: 150, cache_creation_input_tokens: 40 });
+  assert.equal(reported.promptTokenCount, 200);
+  assert.equal(reported.cachedContentTokenCount, 150);
+  assert.equal(written, 40);
+
+  // Anthropic counts uncached input separately when no aggregate prompt count is present.
+  const split = usageTracker((counts, cacheWrite) => {
+    reported = counts;
+    written = cacheWrite;
+  });
+  let outcome = split({ input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 150, cache_creation_input_tokens: 40 });
+  assert.equal(reported.promptTokenCount, 200);
+  assert.equal(reported.cachedContentTokenCount, 150);
+  assert.equal(reported.outputTokenCount, 5);
+  assert.equal(written, 40);
+  assert.equal(outcome.metadata.promptTokenCount, 200);
+  assert.equal(outcome.metadata.cachedContentTokenCount, 150);
+  assert.equal(outcome.metadata.candidatesTokenCount, 5);
+  assert.equal(outcome.advanced, true);
+
+  // Cumulative snapshot updates without repeating cache fields remain stable.
+  outcome = split({ output_tokens: 8 });
+  assert.equal(reported.promptTokenCount, 200);
+  assert.equal(reported.cachedContentTokenCount, 150);
+  assert.equal(reported.outputTokenCount, 8);
+  assert.equal(outcome.advanced, true);
+  outcome = split({ input_tokens: 10, output_tokens: 8, cache_read_input_tokens: 150, cache_creation_input_tokens: 40 });
+  assert.equal(reported.promptTokenCount, 200);
+  assert.equal(outcome.advanced, false);
+
+  // Partial split snapshots keep their latest cumulative components without summing twice.
+  const partial = usageTracker(counts => { reported = counts; });
+  partial({ input_tokens: 10, cache_read_input_tokens: 150 });
+  assert.equal(reported.promptTokenCount, 160);
+  partial({ cache_creation_input_tokens: 40 });
+  assert.equal(reported.promptTokenCount, 200);
+  partial({ cache_read_input_tokens: 170 });
+  assert.equal(reported.promptTokenCount, 220);
+
+  // Complete totals and OpenAI detail fields must not have cache counts added again.
+  const mixed = usageTracker((counts, cacheWrite) => { reported = counts; written = cacheWrite; });
+  mixed({ prompt_tokens: 210, cache_read_input_tokens: 150, cache_creation_input_tokens: 40 });
+  assert.equal(reported.promptTokenCount, 210);
+  mixed({ prompt_tokens: 220, prompt_tokens_details: { cached_tokens: 100, cache_write_tokens: 40 }, cache_read_input_tokens: 150 });
+  assert.equal(reported.promptTokenCount, 220);
+  assert.equal(reported.cachedContentTokenCount, 100);
+  assert.equal(written, 40);
 });
 
 test('asks for streamed usage and reads DeepSeek cache hits', async (context) => {
@@ -276,14 +388,30 @@ test('asks for streamed usage and reads DeepSeek cache hits', async (context) =>
 });
 
 test('names Lab and the conversation to third parties, and keeps the subscription headers', () => {
-  const { clientHeaders } = require('../lab/provider-wire.cjs');
+  const { clientHeaders, generationSession } = require('../lab/provider-wire.cjs');
   assert.deepEqual(clientHeaders({ baseUrl: 'https://api.x.ai/v1' }, 'agy-lab-s'),
     { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s', 'x-grok-conv-id': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://opencode.ai/zen/go/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s', 'x-opencode-session': 'agy-lab-s', 'x-session-affinity': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://zen.opencode.ai/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s', 'x-opencode-session': 'agy-lab-s', 'x-session-affinity': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://evil-opencode.ai/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'http://opencode.ai/zen/go/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://relay.example/v1', wireApi: 'responses' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s', 'session-id': 'agy-lab-s' });
   assert.deepEqual(clientHeaders({ baseUrl: 'http://127.0.0.1:3425/v1' }, 'agy-lab-s'),
     { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s' });
   assert.deepEqual(clientHeaders({ baseUrl: 'https://api.deepseek.com' }, undefined), { 'user-agent': 'agy-lab' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://opencode.ai/zen/go/v1' }, undefined), { 'user-agent': 'agy-lab' });
   assert.deepEqual(clientHeaders({ baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }, 'agy-lab-s'), { 'session-id': 'agy-lab-s' });
   assert.deepEqual(clientHeaders({ baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }, undefined), {});
+
+  assert.equal(generationSession({ baseUrl: 'https://opencode.ai/zen/go/v1' }, 'agy-lab-s'), 'agy-lab-s');
+  assert.match(generationSession({ baseUrl: 'https://opencode.ai/zen/go/v1' }, undefined), /^agy-lab-[0-9a-f-]{36}$/);
+  assert.equal(generationSession({ baseUrl: 'https://api.deepseek.com' }, undefined), undefined);
+  assert.equal(generationSession({ baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }, undefined), undefined);
 });
 
 test('accepts a last event without a blank line and still rejects a truncated stream', async (context) => {
@@ -309,4 +437,116 @@ test('names the output limit as official OpenAI models require', () => {
   };
   assert.deepEqual(limits('https://api.openai.com/v1'), { max_tokens: undefined, max_completion_tokens: 100 });
   assert.deepEqual(limits('https://gateway.example.test/v1'), { max_tokens: 100, max_completion_tokens: undefined });
+});
+
+test('attaches upstream modelVersion and responseId to streamed chat chunks with connection fallback', async (context) => {
+  let call = 0;
+  const baseUrl = await serverFor((request, response) => {
+    request.resume();
+    call++;
+    if (call === 1) {
+      sendEvents(response, [
+        { id: 'chatcmpl-123', model: 'gpt-5.4-2026-03-05', ...streamEvent({ reasoning_content: '想一想' }) },
+        { id: 'chatcmpl-123', model: 'gpt-5.4-2026-03-05', ...streamEvent({ content: '好' }) },
+        { id: '', model: '   ', ...streamEvent({}, 'stop') },
+        { choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } },
+        '[DONE]',
+      ]);
+      return;
+    }
+    sendEvents(response, [
+      streamEvent({ content: 'fallback' }, 'stop'),
+      { choices: [], usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 } },
+      '[DONE]',
+    ]);
+  }, context);
+
+  const chunks = [];
+  await generate({
+    connection: { baseUrl, model: 'gpt-5.4' },
+    request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    onChunk: chunk => chunks.push(chunk),
+  });
+  assert.equal(chunks.length, 4);
+  for (const chunk of chunks) {
+    assert.equal(chunk.modelVersion, 'gpt-5.4-2026-03-05');
+    assert.equal(chunk.responseId, 'chatcmpl-123');
+  }
+
+  const fallbackChunks = [];
+  await generate({
+    connection: { baseUrl, model: 'local-coder' },
+    request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    onChunk: chunk => fallbackChunks.push(chunk),
+  });
+  assert.equal(fallbackChunks.length, 3);
+  for (const chunk of fallbackChunks) {
+    assert.equal(chunk.modelVersion, 'local-coder');
+    assert.equal(Object.hasOwn(chunk, 'responseId'), false);
+  }
+});
+
+test('retries SSE server_error before output and classifies post-output drops as transient', async context => {
+  let posts = 0;
+  const baseUrl = await serverFor((request, response) => {
+    request.resume();
+    posts++;
+    if (posts === 1) {
+      sendEvents(response, [{ error: { code: 'server_error', message: 'Network connection lost.' } }]);
+      return;
+    }
+    sendEvents(response, [streamEvent({ content: 'Recovered' }, 'stop'), '[DONE]']);
+  }, context);
+  const chunks = [];
+  let retry;
+  await generate({
+    connection: { baseUrl, model: 'deepseek-v4.1-flash' },
+    request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    streamRetryDelay: 0,
+    onChunk: chunk => chunks.push(chunk),
+    onTransportFailure: failure => { retry = failure.retry; },
+  });
+  assert.equal(posts, 2);
+  assert.equal(retry, 'stream_reset');
+  assert.equal(chunks[0].candidates[0].content.parts[0].text, 'Recovered');
+
+  let droppedPosts = 0;
+  const dropUrl = await serverFor((request, response) => {
+    request.resume();
+    droppedPosts++;
+    sendEvents(response, [
+      streamEvent({ content: 'partial' }),
+      { error: { code: 'server_error', message: 'Network connection lost.' } },
+    ]);
+  }, context);
+  const partialChunks = [];
+  await assert.rejects(generate({
+    connection: { baseUrl: dropUrl, model: 'deepseek-v4.1-flash' },
+    request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    streamRetryDelay: 0,
+    onChunk: chunk => partialChunks.push(chunk),
+  }), error => {
+    assert.equal(error.transientStreamFailure, true);
+    assert.match(error.message, /code=server_error.*Network connection lost/);
+    return true;
+  });
+  assert.equal(droppedPosts, 1);
+  assert.equal(partialChunks[0].candidates[0].content.parts[0].text, 'partial');
+
+  let businessPosts = 0;
+  const businessUrl = await serverFor((request, response) => {
+    request.resume();
+    businessPosts++;
+    sendEvents(response, [{ error: { code: 'invalid_request_error', type: 'invalid_request_error', message: 'bad' } }]);
+  }, context);
+  await assert.rejects(generate({
+    connection: { baseUrl: businessUrl, model: 'deepseek-v4.1-flash' },
+    request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    streamRetryDelay: 0,
+    onChunk() {},
+  }), error => {
+    assert.notEqual(error.transientStreamFailure, true);
+    return true;
+  });
+  assert.equal(businessPosts, 1);
 });

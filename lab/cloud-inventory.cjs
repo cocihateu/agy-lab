@@ -5,7 +5,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { newShape, addShape, serializeShape } = require('./inventory-shape.cjs');
 const { cacheSample } = require('./provider-usage.cjs');
+const { subscriptionHistory } = require('./subscription-diagnostics.cjs');
 
 const SAMPLED = {
   '/v1internal:streamGenerateContent': { request: true, response: true },
@@ -16,73 +18,10 @@ const SAMPLED = {
   '/v1internal:listExperiments': { response: true, orchestratorFlags: true },
 };
 const MAX_SAMPLE = 8 * 1024 * 1024;
-const MAX_DEPTH = 24;
-const MAX_VALUES = 64;
-const SENSITIVE_KEY = /project|email|user|account|secret|password|credential|cookie|session|^auth|(?:access|refresh|id|auth|bearer|oauth)_?token|(?:api|private|access)_?key/i;
-const ROLE_VALUE = new Set(['user', 'model', 'function', 'system', 'tool']);
-const ROLE_PATHS = new Set(['.request.contents[].role', '.request.systemInstruction.role', '.response.candidates[].content.role']);
-const ENUM_PATHS = new Set(['.request.toolConfig.functionCallingConfig.mode', '.response.candidates[].finishReason']);
-const TOOL_PATHS = new Set([
-  '.request.tools[].functionDeclarations[].name',
-  '.request.contents[].parts[].functionCall.name', '.request.contents[].parts[].functionResponse.name',
-  '.response.candidates[].content.parts[].functionCall.name',
-]);
-const MODEL_FIELDS = /^\.models\..+\.(?:displayName|model|apiProvider|modelProvider|maxTokens|maxOutputTokens|supportsImages|supportsThinking|recommended)$/;
 
 function modelOf(document) {
   const model = document?.model ?? document?.request?.model;
   return typeof model === 'string' ? model : undefined;
-}
-
-function newShape() {
-  return { types: new Set(), values: new Map(), fields: new Map(), items: undefined };
-}
-
-function keepValue(context, value) {
-  if (context.sensitive) return false;
-  if (context.catalogue && MODEL_FIELDS.test(context.path)) {
-    return typeof value !== 'string' || value.length <= 200;
-  }
-  if (typeof value !== 'string') return false;
-  if (ROLE_PATHS.has(context.path)) return ROLE_VALUE.has(value);
-  if (ENUM_PATHS.has(context.path)) return /^[A-Z][A-Z0-9_]{1,63}$/.test(value);
-  return TOOL_PATHS.has(context.path);
-}
-
-function addShape(shape, value, context) {
-  const type = Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
-  shape.types.add(type);
-  // Tool outputs can contain user data even in object keys (e.g. a map keyed by file path).
-  if (context.depth >= MAX_DEPTH || context.path.endsWith('.functionResponse.response')) return;
-  if (type === 'array') {
-    shape.items ??= newShape();
-    for (const item of value) addShape(shape.items, item, { ...context, path: context.path + '[]', depth: context.depth + 1 });
-    return;
-  }
-  if (type === 'object') {
-    for (const [key, child] of Object.entries(value)) {
-      if (!shape.fields.has(key)) shape.fields.set(key, newShape());
-      addShape(shape.fields.get(key), child, {
-        ...context, path: `${context.path}.${key}`, depth: context.depth + 1,
-        sensitive: context.sensitive || SENSITIVE_KEY.test(key),
-      });
-    }
-    return;
-  }
-  if (type === 'null' || !keepValue(context, value)) return;
-  if (!shape.values.has(type)) shape.values.set(type, new Set());
-  const values = shape.values.get(type);
-  if (values.size < MAX_VALUES) values.add(value);
-}
-
-function serializeShape(shape) {
-  const type = [...shape.types].sort().join('|');
-  if (!shape.values.size && !shape.fields.size && !shape.items) return type;
-  const out = { type };
-  if (shape.values.size) out.values = Object.fromEntries([...shape.values].map(([name, set]) => [name, [...set]]));
-  if (shape.fields.size) out.fields = Object.fromEntries([...shape.fields].map(([key, child]) => [key, serializeShape(child)]));
-  if (shape.items) out.items = serializeShape(shape.items);
-  return out;
 }
 
 function decodeBody(buffer, encoding, maxOutputLength = MAX_SAMPLE) {
@@ -159,7 +98,11 @@ class Inventory {
     // Every external call of this run, one JSON line each, so long tasks are not cut to the
     // summary's recent window. Each prefix variant is described once, when first seen.
     this.loggedVariants = new Set();
-    if (typeof file === 'string') this.appendCalls(calls => fs.writeFileSync(calls, '', { mode: 0o600 }));
+    // Desktop resets its detailed per-run trace at startup. CLI already retains separate runs.
+    if (typeof file === 'string') {
+      this.subscriptionHistory = subscriptionHistory(path.dirname(file));
+      this.appendCalls(calls => fs.writeFileSync(calls, '', { mode: 0o600 }));
+    }
   }
 
   resolveFile() {
@@ -207,13 +150,14 @@ class Inventory {
     return { entry: this.entries.get(key), parsed };
   }
 
-  record({ method, url, model, status }) {
+  record({ method, url, model, status, jsonParsingSkipped }) {
     const { entry, parsed } = this.entry(method, url);
     entry.count += 1;
     for (const name of parsed.searchParams.keys()) {
       if (!entry.queryKeys.includes(name)) entry.queryKeys.push(name);
     }
     if (model) entry.models[model] = (entry.models[model] || 0) + 1;
+    if (jsonParsingSkipped) entry.unparsedJsonRequests = (entry.unparsedJsonRequests ?? 0) + 1;
     entry.statuses[status] = (entry.statuses[status] || 0) + 1;
     // The first completed request makes this run immediately discoverable from another terminal.
     if (this.externalCallsBytes !== undefined && !this.hasRecordedRequest) {
@@ -251,8 +195,11 @@ class Inventory {
   // changes between turns of one conversation means the cacheable prefix is not stable. Each
   // distinct system prompt and tool set is described once, by paragraph and tool hashes.
   externalCall(url, {
-    model, providerModel, reasoningEffort, usage, cacheUsage, session, requestType, userTurns, shape, systemUpdate, cacheWriteTokens, unofferedCalls,
+    model, providerModel, reasoningEffort, usage, cacheUsage, session, requestType, userTurns,
+    contentsCount, matchedPrefixCount, stabilityResetReason, shape, systemUpdate, cacheWriteTokens, unofferedCalls,
     generations, postAttempts, usageReports, requestedServiceTier, serviceTier, failed, cancelled,
+    durationMs, hostKeepalives, transportFailures, subscription, systemUpdateBytes, sessionSingleTool,
+    attemptUsage, recoveredTerminal, recoveredToolCalls, hostRetryHint, phaseTools,
   }) {
     const { entry } = this.entry('POST', url);
     const totals = entry.cache ??= { promptTokens: 0, cachedTokens: 0, hitRate: null };
@@ -268,15 +215,29 @@ class Inventory {
     entry.toolVariants = withVariant(entry.toolVariants, shape.tools, shape.toolList);
     const call = {
       at: new Date().toISOString(), model, providerModel, reasoningEffort, session, requestType, userTurns,
+      ...(contentsCount !== undefined ? { contentsCount } : {}),
+      ...(matchedPrefixCount !== undefined ? { matchedPrefixCount } : {}),
+      ...(stabilityResetReason ? { stabilityResetReason } : {}),
       system: shape.system, tools: shape.tools, systemUpdate, generations, postAttempts, usageReports,
+      ...(systemUpdateBytes !== undefined && { systemUpdateBytes }),
+      ...(subscription && { subscription, sessionSingleTool }),
+      ...(postAttempts > 1 && attemptUsage?.length && { attemptUsage }),
+      ...(recoveredTerminal && { recoveredTerminal }),
+      ...(recoveredToolCalls && { recoveredToolCalls }),
+      ...(hostRetryHint && { hostRetryHint }),
       promptTokens: usage?.promptTokenCount, cachedTokens: usage?.cachedContentTokenCount, cacheWriteTokens,
       ...(unreported ? { unreportedPromptTokens: unreported } : {}),
       outputTokens: usage?.outputTokenCount, reasoningTokens: usage?.thoughtsTokenCount,
       requestedServiceTier, serviceTier, failed, cancelled,
       ...(unofferedCalls ? { unofferedCalls } : {}),
+      ...(phaseTools && { phaseTools }),
+      ...(durationMs !== undefined && { durationMs }),
+      ...(hostKeepalives && { hostKeepalives }),
+      ...(transportFailures?.length && { transportFailures }),
     };
     entry.recentCalls = [...(entry.recentCalls || []), call].slice(-MAX_CALLS);
     this.logCall(url, call, shape);
+    if (subscription && this.file) this.subscriptionHistory?.append(call);
     this.scheduleWrite();
   }
 
@@ -289,6 +250,9 @@ class Inventory {
     entry.modelNamesInBody ??= {};
     const model = modelOf(document);
     if (model) entry.modelNamesInBody[model] = (entry.modelNamesInBody[model] || 0) + 1;
+    if (parsed.pathname === '/v1internal:generateContent' && document?.requestType === 'web_search') {
+      entry.nativeWebSearchCalls = (entry.nativeWebSearchCalls ?? 0) + 1;
+    }
     const target = SAMPLED[parsed.pathname];
     if (!target?.request) return;
     if (document === undefined) {
@@ -298,7 +262,7 @@ class Inventory {
     this.addSample(entry, 'requestShape', [document], false);
   }
 
-  sampleResponse(method, url, body, headers) {
+  sampleResponse(method, url, body, headers, observation) {
     const { entry, parsed } = this.entry(method, url);
     const target = SAMPLED[parsed.pathname];
     if (!target?.response || !body.length || body.length > MAX_SAMPLE) return;
@@ -310,6 +274,10 @@ class Inventory {
       return;
     }
     this.addSample(entry, 'responseShape', documents, Boolean(target.catalogue));
+    if (observation) {
+      const call = observation(documents);
+      entry.nativeCacheCalls = [...(entry.nativeCacheCalls || []), call].slice(-MAX_CALLS);
+    }
     if (target.orchestratorFlags) entry.orchestratorFlags = documents.flatMap(document => orchestratorFlags(document));
   }
 

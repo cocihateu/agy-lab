@@ -67,9 +67,9 @@ class SignatureStore {
               if (entry?.history === keyForCall(call) && entry.id === call.id) part.thoughtSignature = entry.signature;
               else delete part.thoughtSignature;
             }
-            if (isPlaceholder(part.thoughtSignature)) {
-              // A native placeholder only identifies private reasoning through its scoped
-              // call ID or position in the original conversation history.
+            if (isPlaceholder(part.thoughtSignature) || (sessionId && !part.thoughtSignature)) {
+              // A native placeholder (or an omitted signature on a secondary parallel call) only
+              // identifies private reasoning through its scoped call ID or conversation position.
               const signature = sessionId && (get(keyForId(call.id)) || get(keyForCall(call)));
               if (signature) part.thoughtSignature = signature;
               else delete part.thoughtSignature;

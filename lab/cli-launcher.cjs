@@ -18,9 +18,9 @@ const { subscriptionSpeed } = require('./subscription-speed.cjs');
 const HELP = `agy-lab init                    创建模型配置并显示文件路径
 agy-lab models [--refresh]      列出模型 ID；--refresh 从服务商更新推理档位和上下文
 agy-lab discover <ID|chatgpt>   列出服务商提供的模型，加 --add <模型>... 写入配置
-agy-lab chatgpt [list|login|use|logout]  管理 ChatGPT 订阅账号
-agy-lab fast <模型 ID> [on|off|test]  查看或切换是否提供 Fast 版；test 消耗订阅额度测试一次
-agy-lab ultra-fast <模型 ID> [on|off|test]  查看或切换是否提供 Ultra Fast 版；test 消耗订阅额度测试一次
+agy-lab chatgpt [list|quota|login|use|logout]  管理 ChatGPT 订阅账号与额度
+agy-lab fast <模型 ID> [on|off|test]  查看或切换 Fast（ChatGPT 订阅 / GPT API）；test 可能产生 API 费用或消耗订阅额度
+agy-lab ultra-fast <模型 ID> [on|off|test]  查看或切换 Ultra Fast（仅 ChatGPT 订阅）；test 消耗订阅额度
 agy-lab mode [google|local]     查看或切换登录方式
 agy-lab errors [会话ID|--all|--list] [--output 文件]  导出会话错误，默认最近出错的会话
 agy-lab requests [运行ID|--all|--list] [--output 文件]  导出 local / google 请求清单，默认最近更新的一次
@@ -29,9 +29,11 @@ agy-lab --remote-control        在 Google 模式下用浏览器接管当前交�
 `;
 // The CLI's own default (main.main); enterprise accounts would need cloudcode-pa instead.
 const CLOUD_CODE_UPSTREAM = 'https://daily-cloudcode-pa.googleapis.com';
-// Variables that select another sign-in or endpoint in the official CLI.
+// Variables that select another sign-in, endpoint, or shared server in the official CLI.
 const AUTH_OVERRIDES = ['GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_API_KEY', 'AGY_ADC_AUTH',
-  'AGY_LLM_GATEWAY_URL', 'AGY_CLI_CDE_AUTH_ACTION', 'CLOUD_CODE_URL'];
+  'AGY_LLM_GATEWAY_URL', 'AGY_CLI_CDE_AUTH_ACTION', 'CLOUD_CODE_URL', 'USE_AICODE', 'AICODE_ENDPOINT_URL',
+  'AGY_USE_BAIC_FETCH_CONFIG', 'AGY_USE_BAIC_FETCH_DEFAULT_CONFIG', 'AGY_CDE_ENTERPRISE_AUTH',
+  'AGY_CDE_SEAMLESS_AUTH', 'AGY_ACP_ENABLE_GATEWAY_AUTH', 'AGY_ENABLE_SHARED_SERVER', 'AGY_ENABLE_HUB', 'AGY_UNIFIED_LOGIN'];
 const MODE_FILE = 'mode.json';
 const MODE_HINT = 'agy-lab mode google   使用 Google 登录，Google 模型与 Lab 模型同在一个会话\n' +
   'agy-lab mode local    只使用 Lab 模型，不需要 Google 登录（默认）';
@@ -176,7 +178,7 @@ function setMode(data, args, googleLogin) {
   }
   if (args.length !== 1 || !['google', 'local'].includes(args[0])) throw new Error(MODE_HINT);
   if (args[0] === 'google' && !googleLogin) {
-    throw new Error('此构建不支持 Google 登录。请用官方 agy 1.5.16 的 macOS Apple Silicon、Windows x64 或 Linux x64（glibc）版本重新构建。');
+    throw new Error('此构建不支持 Google 登录。请按安装包内 INSTALL-CLI.txt 列出的官方 agy 版本重新构建。Intel Mac 和 Linux x64 musl 请使用官方 agy 1.5.32。');
   }
   fs.mkdirSync(data, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(data, MODE_FILE), JSON.stringify({ mode: args[0] }) + '\n', { mode: 0o600 });
@@ -241,7 +243,10 @@ async function main(args, directory = __dirname) {
     await runChatgptCommand(args.slice(1), account());
     return 0;
   }
-  const connections = openCliConnections(data, process.env, { chatgptToken: signal => account().getAccessToken(signal) });
+  const connections = openCliConnections(data, process.env, {
+    chatgptToken: signal => account().getAccessToken(signal),
+    chatgptCredentials: signal => account().getActiveCredentials(signal),
+  });
   if (args[0] === 'discover') {
     await runDiscoverCommand(args.slice(1), createModelCatalog(data, connections));
     return 0;
@@ -269,6 +274,9 @@ async function main(args, directory = __dirname) {
     return triggerBackgroundCheck({ dataDir: data });
   };
   const googleMode = readMode(data) === 'google';
+  if (!googleMode && ['login', 'logout'].includes(options.command)) {
+    throw new Error('Google 登录和退出仅适用于 Google 模式。请先运行 agy-lab mode google。');
+  }
   if (options.remoteControl && !googleMode) {
     throw new Error('当前会话远控需要 Google 登录。请先运行 agy-lab mode google。');
   }

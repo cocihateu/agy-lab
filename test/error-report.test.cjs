@@ -3,6 +3,21 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { conversationGroupId, redactErrorText, formatErrorReport } = require('../lab/error-report.cjs');
+const { withProviderDetails } = require('../lab/model-provider-error.cjs');
+
+test('hides data URL contents without losing the media type on repeated redaction', () => {
+  const message = 'Rejected (data:image/png;base64,Zml4dHVyZQ==) and "data:text/plain;charset=utf-8,hello%20world".';
+  const expected = 'Rejected (data:image/png;base64,[已隐去]) and "data:text/plain;charset=utf-8,[已隐去]".';
+  assert.equal(redactErrorText(message), expected);
+  assert.equal(redactErrorText(expected), expected);
+});
+
+test('redacts attached image data echoed in an upstream error message', () => {
+  const error = withProviderDetails(new Error('Request failed'), { status: 400, headers: new Headers() }, {
+    error: { message: 'Unsupported image data:image/png;base64,Zml4dHVyZQ== in the request' },
+  });
+  assert.equal(error.message, 'Request failed · HTTP 400 · Unsupported image data:image/png;base64,[已隐去] in the request');
+});
 
 test('formats the current model error with its exact cause and separates export and occurrence times', () => {
   const report = formatErrorReport([{
@@ -164,4 +179,17 @@ test('does not extract nested or embedded error objects from Sherlog response bo
     assert.match(report, /HTTP 400 Bad Request[\s\S]+已隐去原始内容/);
     assert.doesNotMatch(report, /synthetic-body-content|Headers:/);
   }
+});
+
+test('redacts unquoted payload lines on export and keeps request identifiers and ordinary prose', () => {
+  for (const label of ['Prompt', 'Tool output', 'tool_result', 'Messages', 'Contents', 'Input']) {
+    const fullError = 'HTTP 400 request_id=req_fixture\r\n  ' + label + ': private body\r\nprivate continuation';
+    const clean = redactErrorText(fullError);
+    assert.equal(redactErrorText(clean), clean);
+    const report = formatErrorReport([{ conversationId: 'legacy', fullError }]);
+    assert.match(report, /HTTP 400 request_id=req_fixture/);
+    assert.doesNotMatch(report, /private/);
+    assert.doesNotMatch(redactErrorText(JSON.stringify({ error: { message: fullError } })), /private/);
+  }
+  assert.equal(redactErrorText('Invalid input: expected an array'), 'Invalid input: expected an array');
 });

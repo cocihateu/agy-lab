@@ -1,29 +1,28 @@
 'use strict';
 
-const { normalizeBaseUrl, messagesFor, toolsFor, httpError, postStream, clientHeaders, isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('./provider-wire.cjs');
-const { consumeProviderStream } = require('./model-provider-error.cjs');
-const { SIWC_RESOURCE_URL, formatSiwcError, siwcRequestTier } = require('./siwc.cjs');
+const { isDeepStrictEqual } = require('node:util');
+const { normalizeBaseUrl, messagesFor, toolsFor, requestProviderStream, clientHeaders, generationSession,
+  latestToolBatchUnpaired, toolCallSignature, isUnpairedToolHistory, isOpencodeUrl,
+  isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('./provider-wire.cjs');
+const { isOpenAIModel } = require('./reasoning.cjs');
+const { SIWC_RESOURCE_URL, formatSiwcError } = require('./siwc.cjs');
+const { requestServiceTier } = require('./subscription-speed.cjs');
 const { readResponses, signatureFrom } = require('./responses-output.cjs');
-const { orderedJsonObject } = require('./canonical-json.cjs');
 
 // Only connections to providers other than OpenAI can choose Responses, so the choice marks them.
 function isCompatible(connection) {
   return connection.wireApi === 'responses';
 }
 
-function callSignatures(request) {
-  const signatures = new Map();
-  let generatedId = 0;
-  for (const content of request.contents || []) {
-    if (content.role !== 'model') continue;
-    for (const part of content.parts || []) {
-      if (!part.functionCall) continue;
-      const id = part.functionCall.id || `call_history_${++generatedId}`;
-      const metadata = signatureFrom(part.thoughtSignature);
-      if (metadata) signatures.set(id, metadata);
-    }
+function signatureForCall(call) {
+  try {
+    const metadata = signatureFrom(toolCallSignature(call));
+    if (metadata?.call.name !== call.function.name) return;
+    if (isDeepStrictEqual(JSON.parse(metadata.call.arguments || '{}'), JSON.parse(call.function.arguments))) return metadata;
+  } catch {
+    // Archived provider metadata may no longer describe the call as recorded by AGY.
+    // Keep the visible pair and omit private reasoning we cannot verify.
   }
-  return signatures;
 }
 
 function inputContent(content) {
@@ -34,59 +33,137 @@ function inputContent(content) {
   });
 }
 
+function prefixMessageParts(messages) {
+  const parts = [];
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) return null;
+    for (const part of message.content) {
+      let text;
+      if (part?.type === 'output_text') text = part.text;
+      else if (part?.type === 'refusal') text = part.refusal;
+      if (typeof text !== 'string') return null;
+      parts.push(text);
+    }
+  }
+  return parts;
+}
+
+function collapseWhitespace(text) {
+  let normalized = '';
+  const starts = [];
+  let space = -1;
+  for (let index = 0; index < text.length; index++) {
+    if (/\s/.test(text[index])) {
+      if (normalized && space < 0) space = index;
+      continue;
+    }
+    if (space >= 0) {
+      normalized += ' ';
+      starts.push(space);
+      space = -1;
+    }
+    normalized += text[index];
+    starts.push(index);
+  }
+  return { normalized, starts };
+}
+
+function matchPrefixSuffix(actual, expected, candidates) {
+  if (actual.endsWith(expected)) return actual.length - expected.length;
+  const { normalized, starts } = collapseWhitespace(actual);
+  for (const candidate of candidates) {
+    if (normalized.endsWith(candidate)) return starts[normalized.length - candidate.length];
+  }
+  return -1;
+}
+
+function originalTextOffset(input, start, offset) {
+  // The match was measured with one extra newline at each host message boundary.
+  let originalOffset = offset;
+  for (let index = start; index < input.length && offset > input[index].content.length; index++) {
+    offset -= input[index].content.length + 1;
+    originalOffset--;
+  }
+  return originalOffset;
+}
+
+function consumePrefixText(input, content, messages) {
+  if (!messages.length || (content && typeof content !== 'string')) return false;
+  const parts = prefixMessageParts(messages);
+  if (!parts) return false;
+  const expected = parts.join('');
+  if (!expected.trim()) return !content?.trim();
+
+  const candidates = [...new Set([expected, parts.join(' ')].map(text => collapseWhitespace(text).normalized))];
+  let start = input.length;
+  let actual = content || '';
+  let spaced = actual;
+  let match = matchPrefixSuffix(actual, expected, candidates);
+  // A continued reply can contain earlier commentary, and the host may split its text across turns.
+  while (match < 0 && input[start - 1]?.role === 'assistant' && typeof input[start - 1].content === 'string' &&
+      !isUnpairedToolHistory(input[start - 1])) {
+    const previous = input[--start].content;
+    actual = previous + actual;
+    spaced = spaced ? `${previous}\n${spaced}` : previous;
+    match = matchPrefixSuffix(actual, expected, candidates);
+    if (match < 0) {
+      const spacedMatch = matchPrefixSuffix(spaced, expected, candidates);
+      if (spacedMatch >= 0) match = originalTextOffset(input, start, spacedMatch);
+    }
+  }
+  if (match < 0) return false;
+  input.length = start;
+  const earlier = actual.slice(0, match);
+  if (earlier) input.push({ role: 'assistant', content: earlier });
+  return true;
+}
+
 function replayPrefix(input, content, prefix) {
-  const messages = prefix.filter(item => item.type === 'message');
-  if (!messages.length) {
-    if (content) input.push({ role: 'assistant', content: inputContent(content) });
+  if (consumePrefixText(input, content, prefix.filter(item => item.type === 'message'))) {
     input.push(...prefix);
     return;
   }
-  const expected = messages.flatMap(item => item.content).map(part => {
-    if (part.type === 'output_text') return part.text;
-    if (part.type === 'refusal') return part.refusal;
-    throw new Error(`Unsupported assistant message content: ${part.type}`);
-  }).join('');
-  if (content && typeof content !== 'string') throw new Error('Cannot replay this assistant message');
-  let actual = content || '';
-  while (actual.length < expected.length && input.at(-1)?.role === 'assistant' &&
-         typeof input.at(-1).content === 'string') {
-    actual = input.pop().content + actual;
-  }
-  // A reply continued after a rejected tool call reaches the host as one message, so it can
-  // start with text that precedes the provider's own message.
-  if (!actual.endsWith(expected)) throw new Error('Cannot replay the assistant message preceding this tool call');
-  const earlier = actual.slice(0, actual.length - expected.length);
-  if (earlier) input.push({ role: 'assistant', content: earlier });
-  input.push(...prefix);
+  if (content) input.push({ role: 'assistant', content: inputContent(content) });
+  input.push(...prefix.filter(item => item.type !== 'message'));
 }
 
-function subscriptionToolJson(value) {
-  // The host can rebuild structured tool objects in a different key order on a later turn.
-  return JSON.stringify(orderedJsonObject(value));
+function consumeMergedPrefix(input, content, signatures) {
+  // The host presents the visible text for a generation before its batch of tool calls.
+  // Match the entire signed text before replaying commentary at each original call boundary.
+  if (signatures.length < 2 || signatures.some(metadata => !metadata)) return false;
+  if (!signatures.slice(1).some(({ prefix }) => prefix.some(item => item.type === 'message'))) return false;
+  const messages = signatures.flatMap(({ prefix }) => prefix.filter(item => item.type === 'message'));
+  return consumePrefixText(input, content, messages);
 }
 
-function inputFor(request, historyUpdates, updateRole, stringifyToolValue) {
-  const signatures = callSignatures(request);
+function inputFor(messages) {
   const originalCallIds = new Map();
   const input = [];
-  for (const message of messagesFor(request, historyUpdates, updateRole, stringifyToolValue)) {
+  for (const message of messages) {
     if (message.role === 'tool') {
       input.push({
         type: 'function_call_output',
         call_id: originalCallIds.get(message.tool_call_id) || message.tool_call_id,
         output: message.content,
       });
+      originalCallIds.delete(message.tool_call_id);
       continue;
     }
-    if (message.role !== 'assistant') {
-      input.push({ role: message.role, content: inputContent(message.content) });
+    if (message.role !== 'assistant' || isUnpairedToolHistory(message)) {
+      // Preserve the identity of tool history notes so replay cannot consume them as commentary.
+      message.content = inputContent(message.content);
+      input.push(message);
       continue;
     }
     let content = message.content;
-    for (const call of message.tool_calls || []) {
-      const metadata = signatures.get(call.id);
+    const calls = message.tool_calls || [];
+    const metadataByCall = calls.map(signatureForCall);
+    const merged = consumeMergedPrefix(input, content, metadataByCall);
+    for (const [index, call] of calls.entries()) {
+      const metadata = metadataByCall[index];
       if (metadata) {
-        replayPrefix(input, content, metadata.prefix);
+        if (merged) input.push(...metadata.prefix);
+        else replayPrefix(input, content, metadata.prefix);
         input.push(metadata.call);
         originalCallIds.set(call.id, metadata.call.call_id);
       } else {
@@ -131,8 +208,8 @@ function toolFields(request, allowedTools) {
   };
 }
 
-// `cache` carries the prompt-cache key, the callable tools when `request.tools` is a stable
-// superset, and a system-instruction update to append after the history.
+// `cache` carries the prompt-cache key, callable tools for a stable tool superset,
+// and checkpointed instruction updates to insert at history boundaries.
 function requestFor(connection, request, effort, cache = {}, serviceTier) {
   if (!connection?.model) throw new Error('A model name is required');
   if (request.generationConfig?.responseMimeType &&
@@ -142,23 +219,30 @@ function requestFor(connection, request, effort, cache = {}, serviceTier) {
   // Other providers may not accept developer messages after the history.
   const updateRole = isCompatible(connection) ? 'user' : 'developer';
   const isSiwc = connection.authType === 'siwc';
-  const input = inputFor(request, cache.historyUpdates, updateRole, isSiwc ? subscriptionToolJson : undefined);
-  if (cache.systemUpdate) input.push({ role: updateRole, content: cache.systemUpdate });
+  const messages = messagesFor(request, cache.historyUpdates, updateRole, { ignorePlainThoughts: true });
+  const input = inputFor(messages);
   const tools = toolFields(request, cache.allowedTools);
-  if (isSiwc) return subscriptionRequest(connection, input, effort, tools, cache.key, serviceTier);
+  const singleToolCall = Boolean(tools.tools) && tools.tool_choice !== 'none' && latestToolBatchUnpaired(messages);
+  if (isSiwc) return subscriptionRequest(connection, input, effort, tools, cache.key, serviceTier, singleToolCall);
   const payload = {
     model: connection.model,
     input,
     store: false,
     stream: true,
-    // The AGY language server discards call IDs from tool results.
-    parallel_tool_calls: false,
   };
-  // Compatible gateways may reject OpenAI's optional request fields. Any encrypted reasoning
-  // they return is still replayed with the corresponding tool call.
+  if (singleToolCall && !isCompatible(connection)) payload.parallel_tool_calls = false;
+  const tier = requestServiceTier(connection, serviceTier);
+  if (tier) payload.service_tier = tier;
+  // Compatible gateways may reject OpenAI's optional request fields. OpenAI/Codex models on
+  // third-party Responses relays still receive `prompt_cache_key` for sticky caching; any
+  // encrypted reasoning they return is still replayed with the corresponding tool call.
   if (!isCompatible(connection)) {
     payload.include = ['reasoning.encrypted_content'];
     if (cache.key) payload.prompt_cache_key = cache.key;
+  } else if (cache.key && isOpenAIModel(connection.model)) {
+    payload.prompt_cache_key = cache.key;
+  } else if (cache.session && isOpencodeUrl(connection.baseUrl)) {
+    payload.prompt_cache_key = cache.session;
   }
   if (effort) payload.reasoning = { effort };
   if (request.generationConfig?.maxOutputTokens != null) {
@@ -168,59 +252,73 @@ function requestFor(connection, request, effort, cache = {}, serviceTier) {
 }
 
 // The ChatGPT subscription endpoint rejects system-role items, an output-token limit and
-// `prompt_cache_options` (tested 2026-11-26); reasoning replay and the single-call rule apply only
-// when tools are sent. The system prompt goes in a leading developer message: from GPT-6.2 on,
-// top-level `instructions` follow the input and are never cached.
-function subscriptionRequest(connection, input, effort, tools, cacheKey, serviceTier) {
+// `prompt_cache_options` (tested 2026-11-26); reasoning replay applies only when tools are
+// sent. The system prompt goes in a leading developer message: from GPT-6.2 on, top-level
+// `instructions` follow the input and are never cached.
+function subscriptionRequest(connection, input, effort, tools, cacheKey, serviceTier, singleToolCall) {
   if (input[0]?.role === 'system') input[0] = { ...input[0], role: 'developer' };
   const payload = { model: connection.model, input, store: false, stream: true };
-  const tier = siwcRequestTier(serviceTier);
+  const tier = requestServiceTier(connection, serviceTier);
   if (tier) payload.service_tier = tier;
   if (effort) payload.reasoning = { effort };
   if (cacheKey) payload.prompt_cache_key = cacheKey;
   if (tools.tools) {
-    payload.parallel_tool_calls = false;
+    if (singleToolCall) payload.parallel_tool_calls = false;
     payload.include = ['reasoning.encrypted_content'];
   }
   return { ...payload, ...tools };
 }
 
 // Also returns subscription service-tier and cache-write metadata outside the Gemini stream.
-async function generateResponses({ connection, request, signal, onChunk, onPost, onUsage, reasoningEffort, serviceTier, cache }) {
+async function generateResponses({
+  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, serviceTier, cache,
+  canRetryStream, streamRetries, streamRetryDelay,
+}) {
   const isSiwc = connection?.authType === 'siwc';
   const openai = !isCompatible(connection);
   const url = (isSiwc ? SIWC_RESOURCE_URL : normalizeBaseUrl(connection?.baseUrl)) + '/responses';
   const payload = requestFor(connection, request, reasoningEffort, cache, serviceTier);
-  const headers = { 'content-type': 'application/json', accept: 'text/event-stream', ...clientHeaders(connection, cache?.session) };
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    ...clientHeaders(connection, generationSession(connection, cache?.session)),
+  };
   if (connection.apiKey) headers.authorization = `Bearer ${connection.apiKey}`;
   const formatError = isSiwc ? (body, status) => formatSiwcError(body, status, serviceTier) : undefined;
   let emitted = false;
   let lastStatus = 0;
+  let singleToolCall = isSiwc && payload.parallel_tool_calls === false;
   async function attempt(bodyPayload, handleChunk) {
-    const response = await postStream(url, {
+    lastStatus = 0;
+    singleToolCall = isSiwc && bodyPayload.parallel_tool_calls === false;
+    return await requestProviderStream(url, {
       method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
-    }, { avoidReplay: isSiwc, onPost });
-    lastStatus = response.status;
-    if (!response.ok) throw await httpError(response, connection.apiKey, formatError);
-    try {
-      return await consumeProviderStream(response, signal, connection.apiKey,
-        () => readResponses(response, handleChunk, { openai, isSiwc, formatError, apiKey: connection.apiKey, signal, onUsage }));
-    } catch (error) {
-      await Promise.resolve().then(() => response.body?.cancel?.()).catch(() => {});
-      throw error;
-    }
+    }, {
+      apiKey: connection.apiKey, formatError, avoidReplay: isSiwc, onPost, onTransportFailure,
+      onResponseHeaders: (resHeaders, status) => { lastStatus = status; onResponseHeaders?.(resHeaders, status); },
+      onChunk: handleChunk, canRetryStream, streamRetries, streamRetryDelay,
+    }, (response, emitChunk, providerIdle) => {
+      lastStatus = response.status;
+      return readResponses(response, emitChunk, {
+        openai, formatError, apiKey: connection.apiKey, signal, onUsage, onPhase, fallbackModel: connection.model,
+        subscription: isSiwc, providerIdle,
+        callableTools: bodyPayload.tool_choice === 'none' ? undefined : bodyPayload.tool_choice?.tools ?? bodyPayload.tools,
+      });
+    });
   }
+  let outcome;
   try {
-    return await attempt(payload, chunk => {
+    outcome = await attempt(payload, chunk => {
       emitted = true;
       return onChunk(chunk);
     });
   } catch (error) {
-    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus, error)
+    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus || error?.status || 0, error)
       ? withoutForcedToolChoice(payload) : null;
     if (!fallback) throw error;
-    return await attempt(fallback, onChunk);
+    outcome = await attempt(fallback, onChunk);
   }
+  return singleToolCall ? { ...outcome, singleToolCall: true } : outcome;
 }
 
 module.exports = { generateResponses, requestFor };

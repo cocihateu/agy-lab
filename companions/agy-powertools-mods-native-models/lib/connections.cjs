@@ -78,7 +78,7 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
       if (row.contextTokens !== undefined) contextSize(row.contextTokens);
       if (row.effortOverride !== undefined) efforts(row.effortOverride);
       if (row.reasoningEfforts !== undefined) efforts(row.reasoningEfforts);
-      if (row.wireApi && !['chat', 'responses'].includes(row.wireApi)) throw new Error('接口格式无效。');
+      if (row.wireApi && !['chat', 'responses', 'anthropic'].includes(row.wireApi)) throw new Error('接口格式无效。');
       if (row.apiKeyEnv) envName(row.apiKeyEnv);
     }
     return rows;
@@ -244,7 +244,7 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
         else row.effortOverride = efforts(input.effortOverride);
       }
       if (input.wireApi !== undefined) {
-        if (!['chat', 'responses'].includes(input.wireApi)) throw new Error('接口格式无效。');
+        if (!['chat', 'responses', 'anthropic'].includes(input.wireApi)) throw new Error('接口格式无效。');
         row.wireApi = input.wireApi;
       }
       if (input.orchestratorOnly !== undefined) {

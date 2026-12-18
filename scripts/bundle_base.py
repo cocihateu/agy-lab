@@ -20,7 +20,12 @@ DEFAULT_CHECKSUMS = PROJECT_ROOT / "build" / "source" / "electron-44.9.1-SHASUMS
 ANTIGRAVITY_2360_ASAR_SHA256 = "d2bc25eab00f2ff6f14395e45f13347eef605af5a63f28db7edbfd2ab42a7571"
 ANTIGRAVITY_2370_ASAR_SHA256 = "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f"
 ANTIGRAVITY_2380_ASAR_SHA256 = "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192"
+ANTIGRAVITY_2390_ASAR_SHA256 = "5648860bfb7c4ed5fca02c94a1f5bc3b373efd906c9b91f11eeab5b605610677"
+ANTIGRAVITY_2400_ASAR_SHA256 = "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396"
+ANTIGRAVITY_2411_ASAR_SHA256 = "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123"
+ANTIGRAVITY_2412_ASAR_SHA256 = "e15441600d9bcd1e4237c83eed0981a77425f7ff1a51335685e08fb82e8bfe63"
 ANTIGRAVITY_UNPACKED_TREE_SHA256 = "6e7ec1d5d3ec795c1690199398b7f8f54527939fe96966de786fc54628f88ecb"
+ANTIGRAVITY_2390_UNPACKED_TREE_SHA256 = "0c0da4f744eac2a9fa844fd0515382d325f276d5186c4e12b243de85f6b9df89"
 # Visible name only: the profile, keychain entries and URL scheme keep the "AGY Lab" identity.
 DISPLAY_NAME = "Antigravity Lab"
 BUNDLE_ID = "com.local.agy-lab"
@@ -33,7 +38,7 @@ OFFICIAL_REQUIREMENT = (
     'and certificate leaf[field.1.2.840.113635.100.6.1.13] '
     'and certificate leaf[subject.OU] = EQHXZ8M8AV'
 )
-WSL_HELPER_FILES = ("wsl-nat.cjs", "wsl-http-peer.py", "wsl-history.py")
+WSL_HELPER_FILES = ("wsl-nat.cjs", "wsl-http-peer.py", "wsl-history.py", "wsl-mcp.py")
 # Same pattern as install_cli.REQUIRE; the CLI installer ships without this module.
 REQUIRE = re.compile(r"""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""")
 # Written by later build steps when bundling optional servers or build metadata.
@@ -93,11 +98,127 @@ def verified_electron_archive(archive, checksums):
         raise RuntimeError("Electron archive checksum does not match the official manifest")
 
 
-def bundle_chinese(project, renderer_source, scratch, app_root):
+def assert_ui_exclusive(zh, powertools):
+    if zh and powertools:
+        raise RuntimeError("不能同时启用中文界面（--zh）和 Agy Powertools（--powertools），请二选一。")
+
+
+def find_node():
+    # Use shutil.which so Windows .cmd/.bat shims and prepended portable Node directories resolve reliably.
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError("需要 Node.js 才能打包界面资源，请先安装 Node.js 或通过安装脚本运行。")
+    return node
+
+
+def bundle_chinese(project, renderer_source, scratch, app_root, *, server):
     renderer = scratch / "renderer-main.js"
     renderer.write_text(renderer_source, encoding="utf-8")
-    run("node", PROJECT_ROOT / "scripts" / "zh_bundle.mjs", project, renderer,
-        app_root / "dist" / "lab" / "zh-runtime.js")
+    output = app_root / "dist" / "lab" / "zh-runtime.js"
+    args = [find_node(), PROJECT_ROOT / "scripts" / "zh_bundle.mjs", project, renderer, output]
+    if "chrome.i18n.getMessage(" in renderer_source:
+        from renderer_patch import read_renderer_catalog
+        catalog = scratch / "renderer-en.json"
+        catalog.write_bytes(read_renderer_catalog(server))
+        args.append(catalog)
+    run(*args)
+    if not output.is_file():
+        raise RuntimeError(f"中文界面打包未生成预期产物：{output}")
+
+
+def bundle_powertools(project, renderer_source, scratch, app_root):
+    renderer = scratch / "renderer-main.js"
+    renderer.write_text(renderer_source, encoding="utf-8")
+    output_dir = app_root / "dist" / "lab" / "powertools"
+    run(find_node(), PROJECT_ROOT / "scripts" / "powertools_bundle.mjs", project, renderer, output_dir)
+    if not (output_dir / "declared-names.json").is_file():
+        raise RuntimeError(f"Agy Powertools 打包未生成预期产物：{output_dir / 'declared-names.json'}")
+
+
+LAB_PRELOAD_MARKER = "// AGY Lab native UI IPC bridge (top-level loopback Hub only)."
+LAB_PRELOAD_SNIPPET = f"""
+{LAB_PRELOAD_MARKER}
+(() => {{
+    const {{ contextBridge, ipcRenderer }} = require('electron');
+    if (typeof window === 'undefined' || window !== window.top) return;
+    const isLoopbackHttps = () => ['http:', 'https:'].includes(location.protocol)
+        && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+    const COMMANDS = new Set([
+        'google-accounts', 'google-switch', 'google-add', 'google-backup-preview',
+        'google-backup-import', 'google-remove', 'storage-warning',
+        'siwc-accounts', 'siwc-add', 'siwc-signin', 'siwc-activate', 'siwc-remove',
+        'siwc-cancel-signin', 'siwc-quota', 'siwc-quota-authorize', 'siwc-quota-disconnect', 'siwc-set-codex-bridge', 'siwc-open-usage',
+        'list', 'discover', 'save-discovered', 'test', 'remove', 'gemini-external-models',
+        'set-context', 'set-orchestrator-context', 'set-efforts', 'set-wire-api', 'set-orchestrator-only', 'set-image-support',
+        'set-subscription-speed', 'history-mode', 'set-history-mode',
+        'proxy-state', 'set-proxy', 'refresh-proxy',
+        'mcp-sync-mode', 'set-mcp-sync-mode', 'mcp-import-preview', 'mcp-import-apply',
+        'open-lab-config-dir', 'show-cloud-inventory', 'export-errors', 'check-for-updates',
+    ]);
+    const EVENTS = new Set(['google-renewal-changed', 'siwc-quota-changed', 'open-panel']);
+    contextBridge.exposeInMainWorld('__agyLabBridge', {{
+        invoke(command, ...args) {{
+            if (!isLoopbackHttps() || !COMMANDS.has(command)) {{
+                return Promise.reject(new Error('此操作仅限 AGY Lab 本地主窗口。'));
+            }}
+            return ipcRenderer.invoke('agy-lab:' + command, ...args);
+        }},
+        on(eventName, listener) {{
+            if (!isLoopbackHttps() || !EVENTS.has(eventName) || typeof listener !== 'function') {{
+                return () => {{}};
+            }}
+            const channel = 'agy-lab:' + eventName;
+            const wrapped = (_event, payload) => listener(payload);
+            ipcRenderer.on(channel, wrapped);
+            return () => ipcRenderer.removeListener(channel, wrapped);
+        }},
+    }});
+}})();
+"""
+
+
+def patch_preload_lab(app_root):
+    path = app_root / "dist" / "preload.js"
+
+    def transform(source):
+        if LAB_PRELOAD_MARKER in source:
+            return source
+        return source.rstrip() + "\n" + LAB_PRELOAD_SNIPPET
+
+    update_file(path, transform)
+
+
+POWERTOOLS_PRELOAD_MARKER = "// AGY Lab Powertools IPC bridge (no CDP port)."
+POWERTOOLS_PRELOAD_SNIPPET = f"""
+{POWERTOOLS_PRELOAD_MARKER}
+(() => {{
+    const {{ contextBridge, ipcRenderer }} = require('electron');
+    if (typeof window === 'undefined' || window !== window.top) return;
+    const isLoopbackHttps = () => ['http:', 'https:'].includes(location.protocol)
+        && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+    contextBridge.exposeInMainWorld('__agyPowertoolsHost', (payload) => {{
+        if (typeof payload === 'string' && isLoopbackHttps()) {{
+            ipcRenderer.send('agy-lab:powertools-host', payload);
+        }}
+    }});
+    contextBridge.exposeInMainWorld('__agyPowertoolsPasteHost', (payload) => {{
+        if (typeof payload === 'string' && isLoopbackHttps()) {{
+            ipcRenderer.send('agy-lab:powertools-paste-host', payload);
+        }}
+    }});
+}})();
+"""
+
+
+def patch_preload_powertools(app_root):
+    path = app_root / "dist" / "preload.js"
+
+    def transform(source):
+        if POWERTOOLS_PRELOAD_MARKER in source:
+            return source
+        return source.rstrip() + "\n" + POWERTOOLS_PRELOAD_SNIPPET
+
+    update_file(path, transform)
 
 
 def find_asar(search_path=None, environment=None):
@@ -201,6 +322,15 @@ try {
             "const PROTOCOL = 'agy-lab';",
             "protocol selection",
         )
+        startup_failure = "        const msg = err.message;\n        if (HEADLESS) {\n            console.error('Startup failed:', msg);"
+        # Older hosts can still recover through HTTPS_PROXY and the original startup prompt.
+        if source.count(startup_failure) == 1:
+            source = source.replace(startup_failure, """        if (!HEADLESS && err.code === 'AGY_LAB_PROXY_ROUTE_CONFLICT') {
+            hasStartedMainApplication = true;
+            await require('./lab/main.cjs').openProxyRecovery(err.message);
+            return;
+        }
+""" + startup_failure, 1)
         tray_setup = """        if (process.platform === "win32") require('./lab/main.cjs').addTrayMenu(tray_1.insertTrayMenuItem);"""
         if linux_desktop:
             tray_setup = """        const lab = require('./lab/main.cjs');
@@ -221,12 +351,27 @@ try {
                 anchor + "\n    if (!url && !HEADLESS && require('./lab/main.cjs').linuxDesktopAction.handle(commandLine)) return;",
                 "Linux second-instance arguments",
             )
-        return replace_once(
-            source,
-            "        });\n        // The app menu bar isn't reachable on Windows (hidden title bar), so",
-            "        });\n" + tray_setup + "\n        // The app menu bar isn't reachable on Windows (hidden title bar), so",
-            "tray insertion point",
-        )
+        tray_call = "require('./lab/main.cjs').addTrayMenu(tray_1.insertTrayMenuItem);"
+        if not linux_desktop:
+            tray_call = 'if (process.platform === "win32") ' + tray_call
+        tray_comment = "// The app menu bar isn't reachable on Windows (hidden title bar), so"
+        dynamic_tray = f"                }});\n                {tray_comment}"
+        if linux_desktop and dynamic_tray in source:
+            # 2.41 also refreshes the tray on computer activity. Only the initial
+            # refresh marks startup complete, even when the tray stays hidden.
+            initial_syncs = (
+                "        if (!traySettingChangedDuringInit) {\n            syncTray(initialRunInBackground);\n        }",
+                "        computerTrayActive = (0, computer_1.isComputerTrayActive)();\n        refreshTray();",
+            )
+            source = replace_variant(
+                source, [(sync, sync + "\n        require('./lab/main.cjs').linuxDesktopAction.ready();")
+                         for sync in initial_syncs],
+                "Linux desktop action readiness after tray initialization",
+            )
+        return replace_variant(source, (
+            (f"        }});\n        {tray_comment}", f"        }});\n{tray_setup}\n        {tray_comment}"),
+            (dynamic_tray, f"                }});\n                {tray_call}\n                {tray_comment}"),
+        ), "tray insertion point")
 
     update_file(path, transform)
 
@@ -265,7 +410,6 @@ def patch_paths(app_root):
 def patch_language_server(app_root, *, wsl_nat=False):
     path = app_root / "dist" / "languageServer.js"
     wsl_options = ", { hostBridgeUrl }" if wsl_nat else ""
-    proxy_env = ", labWsl.proxyEnv" if wsl_nat else ""
 
     def transform(source):
         source = replace_once(
@@ -280,7 +424,14 @@ def patch_language_server(app_root, *, wsl_nat=False):
         )
         lab_startup = f"""
     const labCloudEndpoint = await require('./lab/cloud-desktop.cjs').cloudEndpoint(lsDefaults_1.LS_CLOUD_CODE_ENDPOINT);
-    const labWsl = wsl ? await require('./lab/wsl.cjs').prepareServer(wsl.distro, labCloudEndpoint, lsDefaults_1.LS_CLOUD_CODE_ENDPOINT{wsl_options}) : null;"""
+    const labWsl = wsl ? await require('./lab/wsl.cjs').prepareServer(wsl.distro, labCloudEndpoint, lsDefaults_1.LS_CLOUD_CODE_ENDPOINT{wsl_options}) : null;
+    const labLaunchEnv = wsl ? null : {{ ...process.env, ...loginShellEnv }};
+    if (labLaunchEnv) {{
+        const labProxy = require('./lab/proxy-desktop.cjs');
+        const descriptor = await labProxy.languageServerProxyEnv({{ env: labLaunchEnv, cloudEndpoint: labCloudEndpoint, trackMainServer: true }});
+        labProxy.applyEnv(labLaunchEnv, descriptor);
+        Object.assign(labLaunchEnv, require('./lab/cloud-desktop.cjs').geminiEnvironment(labCloudEndpoint));
+    }}"""
         startup_anchors = (
             "    const loginShellEnv = await shellEnvReads.take();",
             # 2.38.0 reads the login shell and the WSL server environment together.
@@ -304,22 +455,20 @@ def patch_language_server(app_root, *, wsl_nat=False):
         source = replace_once(
             source,
             "        const env = { ...process.env, ...loginShellEnv };",
-            f"""        const env = {{ ...process.env, ...loginShellEnv }};
+            f"""        const env = labLaunchEnv ?? {{ ...process.env, ...loginShellEnv }};
         env['ANTIGRAVITY_AUTH_SUCCESS_APP'] = '{AUTH_SUCCESS_APP}';""",
             "language-server environment",
         )
         source = replace_once(
             source,
             "            (0, authBootstrap_1.appendWslAuthEnvForwarding)(env);",
-            f"""            (0, authBootstrap_1.appendWslAuthEnvForwarding)(env);
-            require('./lab/wsl.cjs').forwardEnv(env{proxy_env});""",
+            """            (0, authBootstrap_1.appendWslAuthEnvForwarding)(env);
+            require('./lab/wsl.cjs').forwardEnv(env);""",
             "WSL environment forwarding",
         )
         source = patch_wsl_auth_app(source)
         if wsl_nat:
             source = patch_wsl_language_server_lifetime(source)
-            if "WSL_ENV_EXPORTS_VAR" in source:
-                source = keep_wsl_nat_proxy(source)
         return replace_once(
             source,
             "        const isSelfRestart = code === LS_RESTART_EXIT_CODE && !signal;",
@@ -338,22 +487,6 @@ def patch_wsl_auth_app(source):
     if count != expected:
         raise RuntimeError(f"Unsupported runtime: expected {expected} WSL language-server exec hooks, found {count}")
     return source.replace(wsl_exec, f"ANTIGRAVITY_AUTH_SUCCESS_APP={AUTH_SUCCESS_APP} " + wsl_exec)
-
-
-def keep_wsl_nat_proxy(source):
-    """Reassert Lab's Cloud Code proxy after 2.38.0 evaluates the distro's exported environment.
-
-    Those exports carry the login shell's or Windows' proxy settings, which would otherwise
-    replace the HTTP_PROXY that routes the language server to Lab's WSL helper.
-    """
-    return replace_once(
-        source,
-        'eval "$${wsl_1.WSL_ENV_EXPORTS_VAR}"; unset ${wsl_1.WSL_ENV_EXPORTS_VAR}; ',
-        "${labWsl?.proxyEnv ? 'agy_lab_proxy=$HTTP_PROXY; ' : ''}"
-        'eval "$${wsl_1.WSL_ENV_EXPORTS_VAR}"; unset ${wsl_1.WSL_ENV_EXPORTS_VAR}; '
-        "${labWsl?.proxyEnv ? 'HTTP_PROXY=$agy_lab_proxy; export HTTP_PROXY; unset agy_lab_proxy; ' : ''}",
-        "WSL environment exports",
-    )
 
 
 def patch_wsl_language_server_lifetime(source):
@@ -431,7 +564,7 @@ def patch_error_backend(app_root):
         return replace_once(
             source, anchor,
             "        _activeLsCsrfToken = params.csrfToken;\n    }\n"
-            "    require('./lab/error-backends.cjs').setLocalErrorBackend(_activeLsPort, _activeLsCsrfToken);\n}",
+            "    require('./lab/error-backends.cjs').setLocalErrorBackend(_activeLsPort, _activeLsCsrfToken, constants_1.WINDOW_ORIGIN);\n}",
             "language server error monitoring lifecycle",
         )
 
@@ -470,15 +603,55 @@ def patch_wsl(app_root):
         source = replace_once(
             source,
             "    return `$HOME/.antigravity-server/bin/${version}`;",
-            "    return require('./lab/wsl.cjs').installDir(version);",
+            "    return `$HOME/.agy-lab-server/bin/${version}`;",
             "WSL server install directory",
         )
-        return replace_once(
+        source = replace_once(
             source,
-            "    const override = process.env.ANTIGRAVITY_WSL_LS_PATH;",
-            "    const override = require('./lab/wsl.cjs').bundledServer();",
-            "WSL server binary override",
+            "    return process.platform === 'win32' && fs.existsSync(exports.WSL_EXE);",
+            "    return process.platform === 'win32' && fs.existsSync(exports.WSL_EXE)\n"
+            "        && require('./lab/wsl.cjs').hasBundledServer();",
+            "WSL server availability",
         )
+        # Keep the native checksum check and atomic move, using the selected bundle's digest.
+        source = replace_once(
+            source,
+            "async function installServerBinary(distro, version, data) {",
+            "async function installServerBinary(distro, version, data, sha256) {",
+            "WSL binary install function",
+        )
+        source = replace_once(source, "    const sha256 = crypto.hash('sha256', data, 'hex');\n", "", "WSL checksum source")
+        source = replace_once(source, 'const crypto = __importStar(require("crypto"));\n', "", "WSL checksum import")
+        find = (
+            r"    if \(!\(await isServerInstalled\(distro, (?P<version>validatedVersion|version)\)\)\) \{\n"
+            r"        onStatus\?\.\('Downloading the Antigravity binary\\u2026'\);\n"
+            r"        const data = await resolveServerBinarySource\((?P=version), isInsiders(?:, fetchImpl)?\);\n"
+            r"        onStatus\?\.\(`Installing into \$\{distro\}\\u2026`\);\n"
+            r"        await installServerBinary\(distro, (?P=version), data\);\n"
+            r"    \}\n"
+            r"    return serverBinaryPath\((?P=version)\);"
+        )
+        replacement = (
+            "    const { path: serverPath, sha256, installVersion } = await require('./lab/wsl.cjs')\n"
+            r"        .resolveDistroServer(distro, \g<version>, execWsl);" "\n"
+            "    if (!(await isServerInstalled(distro, installVersion))) {\n"
+            r"        onStatus?.(`Installing into ${distro}\\u2026`);" "\n"
+            "        await installServerBinary(distro, installVersion, await fs.promises.readFile(serverPath), sha256);\n"
+            "    }\n"
+            "    return serverBinaryPath(installVersion);"
+        )
+        source, count = re.subn(find, replacement, source)
+        if count != 1:
+            raise RuntimeError(f"Unsupported runtime: expected one WSL server provisioning hook, found {count}")
+        source, count = re.subn(
+            r"/\*\*\n \* Returns the Linux LS binary[^\n]*\n[^\n]*\n \*/\n"
+            r"async function resolveServerBinarySource\([^\n]*\) \{\n[\s\S]*?\n\}\n",
+            "", source,
+        )
+        if count != 1:
+            raise RuntimeError(f"Unsupported runtime: expected one WSL binary download function, found {count}")
+        source = replace_once(source, "exports.resolveServerBinarySource = resolveServerBinarySource;\n", "", "WSL binary download export")
+        return source
 
     update_file(path, transform)
 
@@ -542,6 +715,70 @@ def patch_updater(app_root):
     update_file(path, transform)
 
 
+def patch_lab_pick_retention(app_root):
+    # The Lab-only retention decision must see the latest committed window's choices.
+    anchor = "            for (const [key, value] of Object.entries(changes)) {"
+    hook = "            changes = require('./lab/orchestrator-retention.cjs').retainPicks(currentItems, changes);"
+
+    def transform(source):
+        if "currentItems" not in source.partition(anchor)[0] or hook in source:
+            raise RuntimeError("Unsupported runtime: missing or already patched storage snapshot for Lab picks")
+        return replace_once(source, anchor, hook + "\n" + anchor, "Lab pick retention")
+
+    update_file(app_root / "dist" / "storage.js", transform)
+
+
+def patch_webview_sandbox(app_root):
+    download_routing = app_root / "dist" / "webviewDownloadRouting.js"
+    if download_routing.is_file():
+        download_anchor = (
+            "        if (st) {\n"
+            "            if (st.isSymbolicLink()) {\n"
+            "                throw new Error(`brainDownloadsDir rejects symbolic link segment: \"${levelDir}\"`);\n"
+            "            }\n"
+            "            if (!st.isDirectory()) {\n"
+            "                throw new Error(`brainDownloadsDir segment is not a directory: \"${levelDir}\"`);\n"
+            "            }\n"
+            "        }"
+        )
+        download_replacement = (
+            "        if (st) {\n"
+            "            if (st.isSymbolicLink()) {\n"
+            "                if (levelDir === hierarchyDirs[0] && require('./lab/history-sync.cjs').isSharedBrainLink(levelDir)) {\n"
+            "                    continue;\n"
+            "                }\n"
+            "                throw new Error(`brainDownloadsDir rejects symbolic link segment: \"${levelDir}\"`);\n"
+            "            }\n"
+            "            if (!st.isDirectory()) {\n"
+            "                throw new Error(`brainDownloadsDir segment is not a directory: \"${levelDir}\"`);\n"
+            "            }\n"
+            "        }"
+        )
+        update_file(
+            download_routing,
+            lambda source: replace_once(source, download_anchor, download_replacement, "shared brain download routing"),
+        )
+    upload_validation = app_root / "dist" / "webviewUploadValidation.js"
+    if upload_validation.is_file():
+        upload_anchor = (
+            "        if (st.isSymbolicLink() || !st.isDirectory()) {\n"
+            "            throw new Error(`sandboxUploadsDir rejects symlink or non-directory segment: \"${levelDir}\"`);\n"
+            "        }"
+        )
+        upload_replacement = (
+            "        if (st.isSymbolicLink() && levelDir === brainDir && require('./lab/history-sync.cjs').isSharedBrainLink(levelDir)) {\n"
+            "            continue;\n"
+            "        }\n"
+            "        else if (st.isSymbolicLink() || !st.isDirectory()) {\n"
+            "            throw new Error(`sandboxUploadsDir rejects symlink or non-directory segment: \"${levelDir}\"`);\n"
+            "        }"
+        )
+        update_file(
+            upload_validation,
+            lambda source: replace_once(source, upload_anchor, upload_replacement, "shared brain upload validation"),
+        )
+
+
 def patch_ipc_updater(app_root):
     path = app_root / "dist" / "ipcHandlers.js"
     variants = (
@@ -575,7 +812,9 @@ def read_lab_version():
 
 def write_build_info(
     app_root, *, antigravity_version, platform_name, arch, electron_version, zh, ssh, wsl, google_import,
+    powertools=False,
 ):
+    assert_ui_exclusive(zh, powertools)
     info = {
         "labVersion": read_lab_version(),
         "antigravityVersion": antigravity_version,
@@ -583,6 +822,7 @@ def write_build_info(
         "arch": arch,
         "electronVersion": electron_version,
         "zh": bool(zh),
+        "powertools": bool(powertools),
         "ssh": bool(ssh),
         "wsl": bool(wsl),
         "googleImport": bool(google_import),
@@ -657,6 +897,7 @@ def install_lab(app_root, lab_dir, *, linux_desktop=False, ssh=True, wsl_nat=Fal
     copy_lab(lab_dir, app_root / "dist" / "lab", wsl_nat=wsl_nat)
     bundle_google_oauth_client(app_root / "dist" / "lab")
     patch_main(app_root, linux_desktop=linux_desktop)
+    patch_preload_lab(app_root)
     patch_paths(app_root)
     patch_language_server(app_root, wsl_nat=wsl_nat)
     patch_error_backend(app_root)
@@ -666,6 +907,8 @@ def install_lab(app_root, lab_dir, *, linux_desktop=False, ssh=True, wsl_nat=Fal
     patch_menu(app_root)
     patch_updater(app_root)
     patch_ipc_updater(app_root)
+    patch_lab_pick_retention(app_root)
+    patch_webview_sandbox(app_root)
 
 
 def sign_item(original, target, entitlement_file):

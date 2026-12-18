@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/cocihateu/agy-lab",
   "revision": "62cbd919e8b0a5f1b0b5b559d2dc6b6fe0728ce6",
-  "version": "0.9.6",
+  "version": "1.3.9",
   "modules": [
     "canonical-json",
     "cloud-inventory",
@@ -14,6 +14,8 @@
     "native-models",
     "native-route",
     "native-signatures",
+    "native-model-slots",
+    "execution-context",
     "prefix-shape",
     "provider-stream",
     "provider-usage",
