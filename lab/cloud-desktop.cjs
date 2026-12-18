@@ -10,6 +10,7 @@ const externalActivity = createExternalActivityTracker();
 globalThis.__agyLabExternalActivity = externalActivity;
 
 let shared;
+let activeProxy;
 let gemini;
 let skippedByConnection = new Map();
 const { getBridge } = require('./companion-bridge.cjs');
@@ -66,26 +67,39 @@ function geminiEnvironment(url) {
 
 // The proxy in front of `officialEndpoint`, started once per process.
 function sharedProxy(officialEndpoint) {
-  shared ??= (async () => {
-    const bridge = await getBridge();
-    if (!bridge) {
+  if (!shared) {
+    const pending = (async () => {
+      const bridge = await getBridge();
+      if (!bridge) {
+        return startCloudProxy({
+          upstream: officialEndpoint, inventoryFile: inventoryPath(), external: nativeRoute(),
+          observeNativeCache: true,
+        });
+      }
+      const network = await require('./companion-desktop.cjs').prepareNetwork(bridge);
       return startCloudProxy({
-        upstream: officialEndpoint, inventoryFile: inventoryPath(), external: nativeRoute(),
+        upstream: officialEndpoint, inventoryFile: inventoryPath(),
+        external: { ...bridge.route, rewriteExperiments: disableAicodeRouting },
+        agent: network.createCloudAgent(officialEndpoint),
         observeNativeCache: true,
       });
-    }
-    const network = await require('./companion-desktop.cjs').prepareNetwork(bridge);
-    return startCloudProxy({
-      upstream: officialEndpoint, inventoryFile: inventoryPath(),
-      external: { ...bridge.route, rewriteExperiments: disableAicodeRouting },
-      agent: network.createCloudAgent(officialEndpoint),
-      observeNativeCache: true,
+    })().then(proxy => {
+      if (shared === pending) activeProxy = proxy;
+      return proxy;
+    }, error => {
+      if (shared === pending) {
+        shared = undefined;
+        activeProxy = undefined;
+      }
+      throw error;
     });
-  })().catch(error => {
-    shared = undefined;
-    throw error;
-  });
+    shared = pending;
+  }
   return shared;
+}
+
+function resetIdleSockets() {
+  activeProxy?.resetIdleSockets();
 }
 
 async function cloudEndpoint(officialEndpoint) {
@@ -103,4 +117,4 @@ function closeProxyOnQuit(app) {
   });
 }
 
-module.exports = { geminiModels, geminiEnvironment, sharedProxy, cloudEndpoint, inventoryPath, skippedModelLevels, closeProxyOnQuit };
+module.exports = { geminiModels, geminiEnvironment, sharedProxy, cloudEndpoint, inventoryPath, skippedModelLevels, closeProxyOnQuit, resetIdleSockets };
