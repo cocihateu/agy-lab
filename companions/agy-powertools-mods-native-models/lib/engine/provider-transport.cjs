@@ -1,5 +1,7 @@
 // Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
 'use strict';
+const { proxyFetch } = require('./proxy-transport.cjs');
+const { isTunnelSetupFailure } = require('./proxy-tunnel.cjs');
 
 const { performance } = require('node:perf_hooks');
 const { setTimeout: sleep } = require('node:timers/promises');
@@ -24,6 +26,10 @@ const NETWORK_CODES = new Set([
   'MODEL_HEADERS_TIMEOUT', 'MODEL_STREAM_IDLE_TIMEOUT',
 ]);
 const NETWORK_SYSCALLS = new Set(['getaddrinfo', 'connect', 'read', 'write']);
+const TRANSIENT_TUNNEL_CODES = new Set([
+  'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE',
+  'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL',
+]);
 
 function networkCause(error) {
   const cause = error?.cause;
@@ -34,7 +40,11 @@ function networkCause(error) {
 
 function failedBeforeSending(cause) {
   return cause.syscall === 'getaddrinfo' || cause.syscall === 'connect' || cause.code === 'UND_ERR_CONNECT_TIMEOUT'
-    || cause.message === TLS_HANDSHAKE_CLOSED;
+    || cause.message === TLS_HANDSHAKE_CLOSED || isTunnelSetupFailure(cause);
+}
+
+function isRetryableTunnelFailure(cause) {
+  return !isTunnelSetupFailure(cause) || TRANSIENT_TUNNEL_CODES.has(cause.code);
 }
 
 function isReadReset(cause) {
@@ -48,6 +58,7 @@ function isTransientStreamError(error) {
 
 function retryFor({ error, beforeSending, avoidReplay, bounded, budget, limit, attempt, connectRetries }) {
   if (!(error instanceof TypeError) || typeof error.cause?.code !== 'string') return undefined;
+  if (!isRetryableTunnelFailure(error.cause)) return undefined;
   if (beforeSending) return connectRetries < CONNECT_RETRIES ? 'connect' : undefined;
   if (!bounded) return attempt <= CONNECT_RETRIES ? 'before_response' : undefined;
   if (budget.postSend >= limit || !TRANSIENT_STREAM_CODES.has(error.cause.code)) return undefined;
@@ -111,7 +122,7 @@ async function awaitHeaders(send, url, init, timeoutMs = MODEL_IDLE_MS) {
 }
 
 async function postStream(url, init, {
-  fetch: send = fetch, delay = RETRY_DELAY_MS, avoidReplay = false,
+  fetch: send = proxyFetch, delay = RETRY_DELAY_MS, avoidReplay = false,
   retryBudget, postSendRetriesLimit, onPost, onTransportFailure, headersTimeoutMs, canRetryStream,
 } = {}) {
   const bounded = avoidReplay || Boolean(retryBudget);

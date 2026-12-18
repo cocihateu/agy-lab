@@ -407,6 +407,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
   let hasOutput = false;
   let hasVisibleOutput = false;
   let finished = false;
+  let sawDone = false;
 
   function finalizeBlock(index, state) {
     if (!state || finalizedBlocks.has(index)) return;
@@ -428,7 +429,10 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
   }
 
   for await (const frame of responseFrames(response, { signal, providerIdle })) {
-    if (frame.format === 'SSE' && frame.data === '[DONE]') break;
+    if (frame.format === 'SSE' && frame.data === '[DONE]') {
+      sawDone = true;
+      break;
+    }
     let event;
     try {
       event = JSON.parse(frame.data);
@@ -570,7 +574,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
   signal?.throwIfAborted();
   if (!finished) {
     const error = new Error('The model stream ended before a finish event');
-    error.transientStream = true;
+    if (!sawDone) error.transientStream = true;
     throw error;
   }
   return { cacheWriteTokens: latestUsage?.cacheWriteTokens };

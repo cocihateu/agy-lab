@@ -504,3 +504,109 @@ test('companion Anthropic engine preserves prior thinking signature on partial c
  assert.equal(jsonChunks[0]?.modelVersion,'claude-sonnet-fallback');
  assert.equal(jsonChunks[0]?.responseId,'msg_anth_json');
 });
+
+test('companion Anthropic engine does not retry explicit [DONE] without message_stop',async t=>{
+ let attempts=0;
+ const anthUrl=await server(t,async(req,res)=>{
+  await json(req);
+  attempts++;
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  res.end('data: [DONE]\n\n');
+ });
+ await assert.rejects(
+  ()=>generate({
+   connection:{baseUrl:anthUrl,model:'claude-opus-5-5',wireApi:'anthropic',apiKey:'anth-key'},
+   request:{contents:[{role:'user',parts:[{text:'hi'}]}]},
+   signal:AbortSignal.timeout(5000),
+   streamRetries:2,
+   streamRetryDelay:10,
+   onChunk:()=>{},
+  }),
+  /The model stream ended before a finish event/
+ );
+ assert.equal(attempts,1);
+});
+
+test('companion proxyFetch routes remote endpoints through HTTP_PROXY while bypassing 127.0.0.1 and NO_PROXY',async t=>{
+ const {discoverModels}=require('../lib/engine/model-discovery.cjs');
+ const {resolveProxyForUrl,resetIdleProxySockets}=require('../lib/engine/proxy-transport.cjs');
+ const proxyKeys=['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy'];
+ const saved=Object.fromEntries(proxyKeys.map(k=>[k,process.env[k]]));
+ t.after(()=>{
+  resetIdleProxySockets();
+  for(const k of proxyKeys){
+   if(saved[k]===undefined)delete process.env[k];
+   else process.env[k]=saved[k];
+  }
+ });
+ for(const k of proxyKeys)delete process.env[k];
+
+ let localHits=0;
+ const localDirectUrl=await server(t,async(req,res)=>{
+  localHits++;
+  if(req.url==='/v1/models'){
+   res.writeHead(200,{'content-type':'application/json'});
+   res.end(JSON.stringify({data:[{id:'local-m1'}]}));
+   return;
+  }
+  if(req.url==='/v1/chat/completions'){
+   await json(req);
+   chunk(res,'LOCAL_OK');
+   return;
+  }
+  res.writeHead(404);res.end();
+ });
+
+ const proxyRequests=[];
+ const proxyServer=http.createServer((req,res)=>{
+  proxyRequests.push(req.url);
+  if(req.url==='http://model.internal/v1/models'){
+   res.writeHead(200,{'content-type':'application/json'});
+   res.end(JSON.stringify({data:[{id:'remote-m1'}]}));
+   return;
+  }
+  if(req.url==='http://model.internal/v1/chat/completions'){
+   void json(req).then(()=>chunk(res,'PROXY_OK'));
+   return;
+  }
+  res.writeHead(404);res.end();
+ });
+ proxyServer.listen(0,'127.0.0.1');
+ await once(proxyServer,'listening');
+ t.after(()=>{proxyServer.closeAllConnections();proxyServer.close();});
+ const proxyUrl=`http://127.0.0.1:${proxyServer.address().port}`;
+
+ process.env.HTTP_PROXY=proxyUrl;
+ process.env.NO_PROXY='';
+
+ // 1. 127.0.0.1 (e.g. local Magpie) always bypasses HTTP_PROXY
+ const localModels=await discoverModels({baseUrl:localDirectUrl},AbortSignal.timeout(5000));
+ assert.equal(localModels[0]?.id,'local-m1');
+ const localChunks=[];
+ await generate({
+  connection:{baseUrl:localDirectUrl,model:'m1',wireApi:'chat'},
+  request:{contents:[{role:'user',parts:[{text:'hi'}]}]},
+  signal:AbortSignal.timeout(5000),
+  onChunk:c=>localChunks.push(c),
+ });
+ assert.match(JSON.stringify(localChunks),/LOCAL_OK/);
+ assert.equal(localHits,2);
+ assert.equal(proxyRequests.length,0);
+
+ // 2. Non-loopback endpoint routes through HTTP_PROXY
+ const remoteModels=await discoverModels({baseUrl:'http://model.internal/v1'},AbortSignal.timeout(5000));
+ assert.equal(remoteModels[0]?.id,'remote-m1');
+ const remoteChunks=[];
+ await generate({
+  connection:{baseUrl:'http://model.internal/v1',model:'m1',wireApi:'chat'},
+  request:{contents:[{role:'user',parts:[{text:'hi'}]}]},
+  signal:AbortSignal.timeout(5000),
+  onChunk:c=>remoteChunks.push(c),
+ });
+ assert.match(JSON.stringify(remoteChunks),/PROXY_OK/);
+ assert.deepEqual(proxyRequests,['http://model.internal/v1/models','http://model.internal/v1/chat/completions']);
+
+ // 3. NO_PROXY bypasses HTTP_PROXY for matching hosts
+ process.env.NO_PROXY='model.internal';
+ assert.deepEqual(await resolveProxyForUrl('http://model.internal/v1/models'),{type:'direct'});
+});
