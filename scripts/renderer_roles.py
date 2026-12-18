@@ -54,6 +54,31 @@ def patch_picks(source):
     )
 
 
+def patch_effort_labels(source):
+    # The server names the top thinking level "Extra High"; every menu row, role
+    # summary and the composer tooltip read that text through this one formatter.
+    if "groupsByKey" not in source:
+        return source
+    return replace_one(
+        source,
+        rf'(?<![\w$])function (?P<fn>{IDENT})\((?P<a>{IDENT}),(?P<b>{IDENT}),(?P<c>{IDENT})\)\{{'
+        rf'if\((?P=b)=(?P<wm>{IDENT})\.get\((?P=b)\)\)'
+        rf'if\((?P=c)=\((?P=c)=(?P<lookup>{IDENT})\((?P=b),(?P=c)\)\)\?'
+        rf'(?P=b)\.groupsByKey\.get\((?P=c)\.groupKey\)\?\.labels\.get\((?P=a)\):void 0\)return (?P=c);'
+        rf'return\(Object\.hasOwn\((?P<fallback>{IDENT}),(?P=a)\)\?(?P=fallback)\[(?P=a)\]:void 0\)\?\?(?P=a)\}}',
+        lambda m: (
+            f'function {m["fn"]}({m["a"]},{m["b"]},{m["c"]}){{'
+            f'if({m["b"]}={m["wm"]}.get({m["b"]}))'
+            f'if({m["c"]}=({m["c"]}={m["lookup"]}({m["b"]},{m["c"]}))?'
+            f'{m["b"]}.groupsByKey.get({m["c"]}.groupKey)?.labels.get({m["a"]}):void 0)'
+            f'return agyLabNormalizeTooltipEffort({m["c"]});'
+            f'return agyLabNormalizeTooltipEffort((Object.hasOwn({m["fallback"]},{m["a"]})?'
+            f'{m["fallback"]}[{m["a"]}]:void 0)??{m["a"]})}}'
+        ),
+        "thinking effort label formatter",
+    )
+
+
 def patch_role_provider(source):
     pref_match = re.search(rf'(?<![\w$])({IDENT})\("orchestratorModel",b\)\?\?{UNSPECIFIED},h=', source)
     if not pref_match:
@@ -255,10 +280,11 @@ def _build_orchestrator_row_replacement(m, exec_var, pick_var):
         f'{plan_opt}={is_def}||{cur_plan}<0?void 0:{plan}.find(agyItem=>agyItem.value==={cur_plan})??{def_plan_opt};'
         f'let agyDefExecOpt={exec_var}.find(agyItem=>agyItem.value===agyLabDefExec)??agyLabDefExecOpt,'
         f'agyExecOpt={is_def}||agyLabExec<0?void 0:{exec_var}.find(agyItem=>agyItem.value===agyLabExec)??agyDefExecOpt,'
-        f'agyPlanText={cur_plan}<0?"Unavailable":{plan_opt}?{fmt}({plan_opt},{plan_idx},{hide}):"",'
-        f'agyExecText=agyLabExec<0?"Unavailable":agyExecOpt?{fmt}(agyExecOpt,agyLabExecIdx,{hide}):"";'
+        f'agyPlanText={cur_plan}<0?"Unavailable":{plan_opt}?agyLabNormalizeTooltipEffort({fmt}({plan_opt},{plan_idx},{hide})):"",'
+        f'agyExecText=agyLabExec<0?"Unavailable":agyExecOpt?agyLabNormalizeTooltipEffort({fmt}(agyExecOpt,agyLabExecIdx,{hide})):"";'
         f'{row_label}={is_def}?"Default (Gemini Pro)":'
-        'agyLabOrchestratorLabel(agyPlanText,agyExecText)||"The Orchestrator\'s own planner";'
+        '(agyLabExec<0?agyLabOrchestratorLabel(agyPlanText,agyExecText):agyPlanText||agyExecText)'
+        '||"The Orchestrator\'s own planner";'
         f'{on_def}=()=>{{{set_ov}("default");{select_model}({kept})}};'
         f'{m["jsx"]}min-w-56 max-w-80{m["slcOpen"]}'
         f'onPick:{opt}=>{{{set_ov}(agyLabPickRole({pick_var}?.model,"planner",{opt}.value));{select_model}({kept})}},'
@@ -407,6 +433,7 @@ def patch_source(source):
         re.search(r"replace\(([^,]+),", m[0])[1] + ",\"\"))||f.modelId.startsWith(\"agy-ext-\"))",
         "local Orchestrator model extension")
     source = patch_picks(source)
+    source = patch_effort_labels(source)
     source = patch_role_provider(source)
     source = patch_role_state(source)
     source = patch_picker_menu(source)

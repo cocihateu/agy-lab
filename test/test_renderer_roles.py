@@ -35,6 +35,9 @@ let prefs={orchestratorModel:525,orchestratorExecutorModel:1202},current=0,selec
 let catalog=[525,532,1202,1205].map(value=>({value,modelId:String(value),label:`Model ${value}`}));
 const roles={orchestrators:['532'],executors:['525']},read=selector=>selector();
 const emptyMap=new Map(),emptyArr=[];
+const effortMeta=new WeakMap(),effortFallback={low:"Low",medium:"Medium",high:"High",xhigh:"Extra",max:"Max"};
+const lookupEffort=(m,o)=>m.byOption.get(o);
+function formatEffort(a,b,c){if(b=effortMeta.get(b))if(c=(c=lookupEffort(b,c))?b.groupsByKey.get(c.groupKey)?.labels.get(a):void 0)return c;return(Object.hasOwn(effortFallback,a)?effortFallback[a]:void 0)??a}
 function pref(key,enabled=true){const a=source;if(!enabled&&key.startsWith("orchestrator"))return;switch(key){
 case "orchestratorModel":return a.rootProvider.getState().userConfig?.userSettings?.orchestratorModel??G.Model.UNSPECIFIED;
 case "orchestratorExecutorModel":return prefs.orchestratorExecutorModel??0;}}
@@ -221,7 +224,7 @@ class RendererRolesTest(unittest.TestCase):
         self.assertEqual(result["bothSend"], {"planModel": 525, "planExecuteConfig": {"executionModel": 1202}})
         self.assertEqual(result["bothTrigger"]["label"], "Model 525 \u2192 Model 1202")
         self.assertEqual(result["bothTrigger"]["plannerLabel"], "")
-        self.assertEqual(result["bothRowText"], "Model 525 / Model 1202")
+        self.assertEqual(result["bothRowText"], "Model 525")
         self.assertEqual(result["sameSend"], {"planModel": 525})
         self.assertEqual(result["resetPick"], "default")
         self.assertEqual(result["resetSend"], {"planModel": 900})
@@ -312,7 +315,19 @@ class RendererRolesTest(unittest.TestCase):
             const rows=trigger.tooltipContent.children.map(row=>({
                 role:row.children[0].children[0],value:row.children[1],
             }));
-            console.log(JSON.stringify({label:trigger.label,plannerLabel:trigger.plannerLabel,rows}));
+            const rowText=renderOrchestratorRow().children[0].children[1].children[0];
+            const menuRoles=findSubmenuProps().agyLabRoles;
+            const effortOptions={},effortIdx={byOption:new Map(),groupsByKey:new Map([["neon",{labels:new Map([
+                ["low","Low"],["medium","Medium"],["high","High"],["xhigh","Extra High"],["max","Max"]])}]])};
+            for(const level of ["low","medium","high","xhigh","max"]){
+                effortOptions[level]={effort:level};
+                effortIdx.byOption.set(effortOptions[level],{groupKey:"neon"});
+            }
+            effortMeta.set(effortIdx,effortIdx);
+            const effortLabels=["low","medium","high","xhigh","max"]
+                .map(level=>formatEffort(level,effortIdx,effortOptions[level]));
+            console.log(JSON.stringify({label:trigger.label,plannerLabel:trigger.plannerLabel,rows,rowText,
+                plannerSummary:menuRoles.plannerSummary,executorSummary:menuRoles.executorSummary,effortLabels}));
         """)
         # The composer button drops the Orchestrator caption, the provider prefix and the
         # reasoning suffix; the tooltip keeps full names with Extra High shortened to Xhigh.
@@ -322,6 +337,13 @@ class RendererRolesTest(unittest.TestCase):
             {"role": "Planner: ", "value": "Gemini 4 Neon Xhigh"},
             {"role": "Executor: ", "value": "ag/deepseek-v4.1-flash High"},
         ])
+        # The menu row and both role submenus spell Extra High the same way.
+        self.assertEqual(result["rowText"], "Gemini 4 Neon Xhigh")
+        # The shared effort formatter shortens Extra High in the model list and the
+        # effort radio submenu while leaving every other thinking level alone.
+        self.assertEqual(result["effortLabels"], ["Low", "Medium", "High", "Xhigh", "Max"])
+        self.assertEqual(result["plannerSummary"], "Gemini 4 Neon Xhigh")
+        self.assertEqual(result["executorSummary"], "ag/deepseek-v4.1-flash High")
 
     def test_unknown_selection_persistence_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Unsupported runtime"):
