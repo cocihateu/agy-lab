@@ -448,3 +448,59 @@ test('companion engine retries transient Chat/Responses/Anthropic stream failure
  assert.deepEqual(anthCall?.functionCall?.args,{path:'x.js'});
  assert.ok(anthCall?.thoughtSignature);
 });
+
+test('companion Anthropic engine preserves prior thinking signature on partial content_block_stop and attaches metadata',async t=>{
+ // 1. SSE: index 0 thinking omits content_block_stop, index 1 tool_use receives content_block_stop -> signature still preserved + message_start metadata attached
+ const sseUrl=await server(t,async(req,res)=>{
+  await json(req);
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const events=[
+   {type:'message_start',message:{id:'msg_anth_1',model:'claude-opus-5-5-20260101',usage:{input_tokens:5}}},
+   {type:'content_block_start',index:0,content_block:{type:'thinking',thinking:'plan'}},
+   {type:'content_block_delta',index:0,delta:{type:'signature_delta',signature:'sig-partial-stop'}},
+   // Omit content_block_stop for index 0, but emit content_block_stop for index 1
+   {type:'content_block_start',index:1,content_block:{type:'tool_use',id:'toolu_partial',name:'read_sample',input:{}}},
+   {type:'content_block_delta',index:1,delta:{type:'input_json_delta',partial_json:'{"path":"y.js"}'}},
+   {type:'content_block_stop',index:1},
+   {type:'message_delta',delta:{stop_reason:'tool_use'},usage:{output_tokens:7}},
+   {type:'message_stop'},
+  ];
+  res.end(events.map(e=>`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
+ });
+ const sseChunks=[];
+ await generate({
+  connection:{baseUrl:sseUrl,model:'claude-opus-5-5',wireApi:'anthropic',apiKey:'anth-key'},
+  request:{contents:[{role:'user',parts:[{text:'hi'}]}],tools:[{functionDeclarations:[{name:'read_sample',parameters:{type:'object'}}]}]},
+  signal:AbortSignal.timeout(5000),
+  onChunk:c=>sseChunks.push(c),
+ });
+ const sseCall=sseChunks.flatMap(c=>(c.candidates||[]).flatMap(cand=>cand.content?.parts||[])).find(p=>p.functionCall);
+ assert.equal(sseCall?.functionCall?.name,'read_sample');
+ assert.deepEqual(sseCall?.functionCall?.args,{path:'y.js'});
+ assert.ok(sseCall?.thoughtSignature);
+ assert.equal(sseChunks[0]?.modelVersion,'claude-opus-5-5-20260101');
+ assert.equal(sseChunks[0]?.responseId,'msg_anth_1');
+
+ // 2. JSON whole message: uses message id and falls back to connection.model when message.model is omitted
+ const jsonUrl=await server(t,async(req,res)=>{
+  await json(req);
+  res.writeHead(200,{'content-type':'application/json'});
+  res.end(JSON.stringify({
+   id:'msg_anth_json',
+   type:'message',
+   role:'assistant',
+   content:[{type:'text',text:'JSON OK'}],
+   stop_reason:'end_turn',
+   usage:{input_tokens:3,output_tokens:2},
+  }));
+ });
+ const jsonChunks=[];
+ await generate({
+  connection:{baseUrl:jsonUrl,model:'claude-sonnet-fallback',wireApi:'anthropic',apiKey:'anth-key'},
+  request:{contents:[{role:'user',parts:[{text:'hi'}]}]},
+  signal:AbortSignal.timeout(5000),
+  onChunk:c=>jsonChunks.push(c),
+ });
+ assert.equal(jsonChunks[0]?.modelVersion,'claude-sonnet-fallback');
+ assert.equal(jsonChunks[0]?.responseId,'msg_anth_json');
+});

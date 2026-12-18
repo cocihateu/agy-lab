@@ -7,6 +7,7 @@ const {
   toolsFor,
   responseFrames,
   responseChunk,
+  responseMetadataTracker,
   requestProviderStream,
   clientHeaders,
   generationSession,
@@ -341,8 +342,11 @@ function buildToolPart(id, name, args, pendingThinking) {
   return part;
 }
 
-async function emitWholeMessage(message, onChunk, observeUsage) {
+async function emitWholeMessage(message, onChunk, observeUsage, fallbackModel) {
   const usage = observeUsage(message.usage);
+  const meta = responseMetadataTracker(fallbackModel);
+  meta.observe(message);
+  const emit = (chunk) => onChunk(meta.attach(chunk));
   const pendingThinking = [];
   const toolParts = [];
   let hasOutput = false;
@@ -351,7 +355,7 @@ async function emitWholeMessage(message, onChunk, observeUsage) {
     if (block.type === 'thinking') {
       if (typeof block.thinking === 'string' && block.thinking) {
         hasOutput = true;
-        await onChunk(responseChunk([{ text: block.thinking, thought: true }]));
+        await emit(responseChunk([{ text: block.thinking, thought: true }]));
       }
       if (typeof block.signature === 'string' && block.signature) {
         pendingThinking.push({
@@ -368,7 +372,7 @@ async function emitWholeMessage(message, onChunk, observeUsage) {
       if (typeof block.text === 'string' && block.text) {
         hasOutput = true;
         if (block.text.trim()) hasVisibleOutput = true;
-        await onChunk(responseChunk([{ text: block.text }]));
+        await emit(responseChunk([{ text: block.text }]));
       }
     } else if (block.type === 'tool_use') {
       hasOutput = true;
@@ -381,8 +385,8 @@ async function emitWholeMessage(message, onChunk, observeUsage) {
   if (finishReason === 'STOP' && !hasVisibleOutput && !toolParts.length) {
     throw emptyModelOutputError();
   }
-  await onChunk(responseChunk(finishReason === 'STOP' ? toolParts : [], finishReason));
-  if (usage) await onChunk({ usageMetadata: usage.metadata });
+  await emit(responseChunk(finishReason === 'STOP' ? toolParts : [], finishReason));
+  if (usage) await emit({ usageMetadata: usage.metadata });
   return { cacheWriteTokens: usage?.cacheWriteTokens };
 }
 
@@ -390,12 +394,14 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
   const options = typeof optionsOrUsage === 'function' || optionsOrUsage === undefined
     ? { onUsage: optionsOrUsage, apiKey: legacyApiKey }
     : optionsOrUsage;
-  const { onUsage, apiKey, onPhase, signal, providerIdle } = options;
+  const { onUsage, apiKey, onPhase, fallbackModel, signal, providerIdle } = options;
   const blocks = new Map();
   const finalizedBlocks = new Set();
   const pendingThinking = [];
   const toolParts = [];
   const observeUsage = usageTracker(onUsage);
+  const meta = responseMetadataTracker(fallbackModel);
+  const emit = (chunk) => onChunk(meta.attach(chunk));
   let latestUsage;
   let stopReason;
   let hasOutput = false;
@@ -436,7 +442,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
         throw withProviderDetails(new Error('The model provider reported a stream error'), response, event, apiKey);
       }
       if (event.type === 'message') {
-        return await emitWholeMessage(event, onChunk, observeUsage);
+        return await emitWholeMessage(event, onChunk, observeUsage, fallbackModel);
       }
       throw new Error('The model provider returned an unsupported Anthropic response');
     }
@@ -449,6 +455,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
       throw withProviderDetails(error, response, event, apiKey);
     }
     if (type === 'message_start') {
+      meta.observe(event.message);
       const report = observeUsage(event.message?.usage);
       if (report) {
         latestUsage = report;
@@ -475,7 +482,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
         if (state.thinking) {
           providerIdle?.progress();
           hasOutput = true;
-          await onChunk(responseChunk([{ text: state.thinking, thought: true }]));
+          await emit(responseChunk([{ text: state.thinking, thought: true }]));
         }
       } else if (state.type === 'text') {
         onPhase?.({ phase: 'streaming' });
@@ -483,7 +490,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
           providerIdle?.progress();
           hasOutput = true;
           if (cb.text.trim()) hasVisibleOutput = true;
-          await onChunk(responseChunk([{ text: cb.text }]));
+          await emit(responseChunk([{ text: cb.text }]));
         }
       } else if (state.type === 'tool_use') {
         providerIdle?.progress();
@@ -500,7 +507,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
           providerIdle?.progress();
           onPhase?.({ phase: 'thinking' });
           hasOutput = true;
-          await onChunk(responseChunk([{ text: delta.thinking, thought: true }]));
+          await emit(responseChunk([{ text: delta.thinking, thought: true }]));
         }
       } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
         if (state) state.signature += delta.signature;
@@ -511,7 +518,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
           onPhase?.({ phase: 'streaming' });
           hasOutput = true;
           if (delta.text.trim()) hasVisibleOutput = true;
-          await onChunk(responseChunk([{ text: delta.text }]));
+          await emit(responseChunk([{ text: delta.text }]));
         }
       } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
         if (state) state.inputJson += delta.partial_json;
@@ -526,6 +533,11 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
       const state = blocks.get(event.index);
       if (!state) continue;
       providerIdle?.progress();
+      if (Number.isInteger(event.index)) {
+        for (const priorIndex of [...blocks.keys()].filter(idx => idx < event.index && !finalizedBlocks.has(idx)).sort((a, b) => a - b)) {
+          finalizeBlock(priorIndex, blocks.get(priorIndex));
+        }
+      }
       finalizeBlock(event.index, state);
       continue;
     }
@@ -549,8 +561,8 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
       const finishReason = finishReasonFor(stopReason, hasOutput || toolParts.length > 0);
       const emptyStop = finishReason === 'STOP' && !hasVisibleOutput && !toolParts.length;
       if (emptyStop) throw emptyModelOutputError();
-      await onChunk(responseChunk(finishReason === 'STOP' ? toolParts : [], finishReason));
-      if (latestUsage) await onChunk({ usageMetadata: latestUsage.metadata });
+      await emit(responseChunk(finishReason === 'STOP' ? toolParts : [], finishReason));
+      if (latestUsage) await emit({ usageMetadata: latestUsage.metadata });
       finished = true;
       return { cacheWriteTokens: latestUsage?.cacheWriteTokens };
     }
@@ -594,7 +606,9 @@ async function generateAnthropic({
       canRetryStream, streamRetries, streamRetryDelay,
     }, (response, emitChunk, providerIdle) => {
       lastStatus = response.status;
-      return readAnthropic(response, emitChunk, { onUsage, apiKey: connection.apiKey, onPhase, signal, providerIdle });
+      return readAnthropic(response, emitChunk, {
+        onUsage, apiKey: connection.apiKey, onPhase, fallbackModel: connection.model, signal, providerIdle,
+      });
     });
   }
   try {
