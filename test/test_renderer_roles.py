@@ -738,7 +738,8 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
         source = source.replace(old_provider, new_provider, 1)
         mendel_fixture = (
             'function opa(a,b){var c=Object.keys(a);return c.length!==Object.keys(b).length?!1:c.every(d=>a[d]===b[d])}'
-            'let mendelCalls=0,mendelResponses=[{},{},{"enable-orchestrator-model-selection":{disabled:!1}}];'
+            'let mendelCalls=0,mendelResponses=[{},{"other-flag":{disabled:!1}},{"other-flag":{disabled:!1},"enable-orchestrator-model-selection":{disabled:!1}}];'
+            'let pendingFlagStates=[true,true,false];'
             'async function ppa(){return mendelResponses[Math.min(mendelCalls++,mendelResponses.length-1)]}'
             'const scheduled=[];'
             'const origSetTimeout=globalThis.setTimeout,origClearTimeout=globalThis.clearTimeout;'
@@ -802,6 +803,7 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
                 loaded: false,
                 pollTimer: 1,
                 experiments: {},
+                isFlagsPending() { return pendingFlagStates[Math.min(Math.max(mendelCalls - 1, 0), pendingFlagStates.length - 1)]; },
                 flagOverrideSync: {retry() {}},
                 stateProvider: {setState(v) { provider.experiments = v; states.push(Object.keys(v)); }},
             };
@@ -814,6 +816,7 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
                 const scheduledAfterReady = scheduled.length;
                 // Trigger an empty fetch again and verify upa clears the pending retry timer.
                 mendelResponses.push({});
+                pendingFlagStates.push(false);
                 await spa(provider);
                 const pendingTimer = provider.agyLabRetryTimer;
                 upa(provider);
@@ -834,7 +837,7 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
         self.assertEqual(result["delay1"], 1000)
         self.assertEqual(result["delay2"], 2000)
         self.assertEqual(result["scheduledAfterReady"], 2)
-        self.assertEqual(result["states"], [[], ["enable-orchestrator-model-selection"], []])
+        self.assertEqual(result["states"], [["other-flag"], ["other-flag", "enable-orchestrator-model-selection"], []])
         self.assertTrue(result["clearedByUpa"])
 
     def test_unknown_selection_persistence_is_rejected(self):

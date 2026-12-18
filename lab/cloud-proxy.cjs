@@ -329,6 +329,12 @@ function expectProbe() {
   };
 }
 
+function destroyFreeSockets(agent) {
+  for (const sockets of Object.values(agent?.freeSockets || {})) {
+    for (const socket of [...sockets]) socket.destroy();
+  }
+}
+
 // `external` optionally serves generations for external models and extends the catalogue:
 // { matches(model), handle(envelope, response), rewriteCatalogue(catalogue),
 //   rewriteExperiments?(document, fetchCatalogue), modelPrefix? }.
@@ -351,6 +357,10 @@ async function startCloudProxy({
         request(target, reqOptions, cb) {
           const lib = target.protocol === 'https:' ? require('node:https') : http;
           return Promise.resolve(lib.request(target, { ...reqOptions, agent: suppliedAgent }, cb));
+        },
+        resetIdleSockets() {
+          pool.resetIdleSockets();
+          destroyFreeSockets(suppliedAgent);
         },
         destroy() { pool.destroy(); suppliedAgent.destroy?.(); },
       }

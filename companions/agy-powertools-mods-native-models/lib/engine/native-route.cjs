@@ -184,7 +184,7 @@ function createNativeRoute({
     try {
       await generateWithOfferedTools(generate, {
         connection, request, reasoningEffort: variant.effort, serviceTier: variant.serviceTier,
-        signal: controller.signal, cache,
+        signal: controller.signal, cache, canRetryStream: () => !response.headersSent,
       }, offered, forward, result);
       response.end();
     } catch (error) {

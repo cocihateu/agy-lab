@@ -7,13 +7,13 @@ const {
   toolsFor,
   responseFrames,
   responseChunk,
-  httpError,
-  postStream,
+  requestProviderStream,
   clientHeaders,
+  generationSession,
   isUnsupportedForcedToolChoiceError,
   withoutForcedToolChoice,
 } = require('./provider-wire.cjs');
-const { consumeProviderStream, withProviderDetails } = require('./model-provider-error.cjs');
+const { emptyModelOutputError, isTransientStreamProviderError, withProviderDetails } = require('./model-provider-error.cjs');
 const { usageTracker } = require('./provider-usage.cjs');
 
 const SIGNATURE_PREFIX = 'agy-anthropic-thinking-v1:';
@@ -346,6 +346,7 @@ async function emitWholeMessage(message, onChunk, observeUsage) {
   const pendingThinking = [];
   const toolParts = [];
   let hasOutput = false;
+  let hasVisibleOutput = false;
   for (const block of message.content || []) {
     if (block.type === 'thinking') {
       if (typeof block.thinking === 'string' && block.thinking) {
@@ -366,31 +367,61 @@ async function emitWholeMessage(message, onChunk, observeUsage) {
     } else if (block.type === 'text') {
       if (typeof block.text === 'string' && block.text) {
         hasOutput = true;
+        if (block.text.trim()) hasVisibleOutput = true;
         await onChunk(responseChunk([{ text: block.text }]));
       }
     } else if (block.type === 'tool_use') {
       hasOutput = true;
+      hasVisibleOutput = true;
       const args = isPlainObject(block.input) ? block.input : parseToolInput('', block.input, block.name);
       toolParts.push(buildToolPart(block.id, block.name, args, pendingThinking));
     }
   }
   const finishReason = finishReasonFor(message.stop_reason, hasOutput);
+  if (finishReason === 'STOP' && !hasVisibleOutput && !toolParts.length) {
+    throw emptyModelOutputError();
+  }
   await onChunk(responseChunk(finishReason === 'STOP' ? toolParts : [], finishReason));
   if (usage) await onChunk({ usageMetadata: usage.metadata });
   return { cacheWriteTokens: usage?.cacheWriteTokens };
 }
 
-async function readAnthropic(response, onChunk, onUsage, apiKey) {
+async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
+  const options = typeof optionsOrUsage === 'function' || optionsOrUsage === undefined
+    ? { onUsage: optionsOrUsage, apiKey: legacyApiKey }
+    : optionsOrUsage;
+  const { onUsage, apiKey, onPhase, signal, providerIdle } = options;
   const blocks = new Map();
+  const finalizedBlocks = new Set();
   const pendingThinking = [];
   const toolParts = [];
   const observeUsage = usageTracker(onUsage);
   let latestUsage;
   let stopReason;
   let hasOutput = false;
+  let hasVisibleOutput = false;
   let finished = false;
 
-  for await (const frame of responseFrames(response)) {
+  function finalizeBlock(index, state) {
+    if (!state || finalizedBlocks.has(index)) return;
+    finalizedBlocks.add(index);
+    if (state.type === 'thinking') {
+      if (state.signature) {
+        pendingThinking.push({ type: 'thinking', thinking: state.thinking, signature: state.signature });
+      }
+    } else if (state.type === 'redacted_thinking') {
+      if (state.data) {
+        pendingThinking.push({ type: 'redacted_thinking', data: state.data });
+      }
+    } else if (state.type === 'tool_use') {
+      hasOutput = true;
+      hasVisibleOutput = true;
+      const args = parseToolInput(state.inputJson, state.initialInput, state.name);
+      toolParts.push(buildToolPart(state.id, state.name, args, pendingThinking));
+    }
+  }
+
+  for await (const frame of responseFrames(response, { signal, providerIdle })) {
     if (frame.format === 'SSE' && frame.data === '[DONE]') break;
     let event;
     try {
@@ -413,10 +444,16 @@ async function readAnthropic(response, onChunk, onUsage, apiKey) {
     const type = event.type ?? frame.event ?? (event.error ? 'error' : undefined);
     if (type === 'ping') continue;
     if (type === 'error' || event.error) {
-      throw withProviderDetails(new Error('The model provider reported a stream error'), response, event, apiKey);
+      const error = new Error('The model provider reported a stream error');
+      if (isTransientStreamProviderError(event)) error.transientStream = true;
+      throw withProviderDetails(error, response, event, apiKey);
     }
     if (type === 'message_start') {
-      latestUsage = observeUsage(event.message?.usage) ?? latestUsage;
+      const report = observeUsage(event.message?.usage);
+      if (report) {
+        latestUsage = report;
+        if (report.advanced) providerIdle?.progress();
+      }
       continue;
     }
     if (type === 'content_block_start') {
@@ -433,12 +470,24 @@ async function readAnthropic(response, onChunk, onUsage, apiKey) {
         inputJson: '',
       };
       if (Number.isInteger(index)) blocks.set(index, state);
-      if (state.type === 'thinking' && state.thinking) {
-        hasOutput = true;
-        await onChunk(responseChunk([{ text: state.thinking, thought: true }]));
-      } else if (state.type === 'text' && typeof cb.text === 'string' && cb.text) {
-        hasOutput = true;
-        await onChunk(responseChunk([{ text: cb.text }]));
+      if (state.type === 'thinking') {
+        onPhase?.({ phase: 'thinking' });
+        if (state.thinking) {
+          providerIdle?.progress();
+          hasOutput = true;
+          await onChunk(responseChunk([{ text: state.thinking, thought: true }]));
+        }
+      } else if (state.type === 'text') {
+        onPhase?.({ phase: 'streaming' });
+        if (typeof cb.text === 'string' && cb.text) {
+          providerIdle?.progress();
+          hasOutput = true;
+          if (cb.text.trim()) hasVisibleOutput = true;
+          await onChunk(responseChunk([{ text: cb.text }]));
+        }
+      } else if (state.type === 'tool_use') {
+        providerIdle?.progress();
+        onPhase?.({ phase: 'tool-args', toolName: state.name || undefined });
       }
       continue;
     }
@@ -448,65 +497,84 @@ async function readAnthropic(response, onChunk, onUsage, apiKey) {
       if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
         if (state) state.thinking += delta.thinking;
         if (delta.thinking) {
+          providerIdle?.progress();
+          onPhase?.({ phase: 'thinking' });
           hasOutput = true;
           await onChunk(responseChunk([{ text: delta.thinking, thought: true }]));
         }
       } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
         if (state) state.signature += delta.signature;
+        if (delta.signature) providerIdle?.progress();
       } else if (delta.type === 'text_delta' && typeof delta.text === 'string') {
         if (delta.text) {
+          providerIdle?.progress();
+          onPhase?.({ phase: 'streaming' });
           hasOutput = true;
+          if (delta.text.trim()) hasVisibleOutput = true;
           await onChunk(responseChunk([{ text: delta.text }]));
         }
       } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
         if (state) state.inputJson += delta.partial_json;
+        if (delta.partial_json) {
+          providerIdle?.progress();
+          onPhase?.({ phase: 'tool-args', toolName: state?.name || undefined });
+        }
       }
       continue;
     }
     if (type === 'content_block_stop') {
       const state = blocks.get(event.index);
       if (!state) continue;
-      if (state.type === 'thinking') {
-        if (state.signature) {
-          pendingThinking.push({ type: 'thinking', thinking: state.thinking, signature: state.signature });
-        }
-      } else if (state.type === 'redacted_thinking') {
-        if (state.data) {
-          pendingThinking.push({ type: 'redacted_thinking', data: state.data });
-        }
-      } else if (state.type === 'tool_use') {
-        hasOutput = true;
-        const args = parseToolInput(state.inputJson, state.initialInput, state.name);
-        toolParts.push(buildToolPart(state.id, state.name, args, pendingThinking));
-      }
+      providerIdle?.progress();
+      finalizeBlock(event.index, state);
       continue;
     }
     if (type === 'message_delta') {
-      latestUsage = observeUsage(event.usage) ?? latestUsage;
-      if (event.delta?.stop_reason) stopReason = event.delta.stop_reason;
+      const report = observeUsage(event.usage);
+      if (report) {
+        latestUsage = report;
+        if (report.advanced) providerIdle?.progress();
+      }
+      if (event.delta?.stop_reason) {
+        stopReason = event.delta.stop_reason;
+        providerIdle?.progress();
+      }
       continue;
     }
     if (type === 'message_stop') {
       if (finished) throw new Error('The model returned multiple finish events');
+      for (const index of [...blocks.keys()].sort((left, right) => left - right)) {
+        finalizeBlock(index, blocks.get(index));
+      }
       const finishReason = finishReasonFor(stopReason, hasOutput || toolParts.length > 0);
+      const emptyStop = finishReason === 'STOP' && !hasVisibleOutput && !toolParts.length;
+      if (emptyStop) throw emptyModelOutputError();
       await onChunk(responseChunk(finishReason === 'STOP' ? toolParts : [], finishReason));
       if (latestUsage) await onChunk({ usageMetadata: latestUsage.metadata });
       finished = true;
       return { cacheWriteTokens: latestUsage?.cacheWriteTokens };
     }
   }
-  if (!finished) throw new Error('The model stream ended before a finish event');
+  signal?.throwIfAborted();
+  if (!finished) {
+    const error = new Error('The model stream ended before a finish event');
+    error.transientStream = true;
+    throw error;
+  }
   return { cacheWriteTokens: latestUsage?.cacheWriteTokens };
 }
 
-async function generateAnthropic({ connection, request, signal, onChunk, onPost, onUsage, reasoningEffort, cache }) {
+async function generateAnthropic({
+  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, cache,
+  canRetryStream, streamRetries, streamRetryDelay,
+}) {
   const url = anthropicUrl(connection?.baseUrl);
   const payload = requestFor(connection, request, reasoningEffort, cache);
   const headers = {
     'content-type': 'application/json',
     accept: 'text/event-stream',
     'anthropic-version': ANTHROPIC_VERSION,
-    ...clientHeaders(connection, cache?.session),
+    ...clientHeaders(connection, generationSession(connection, cache?.session)),
   };
   if (connection.apiKey) {
     headers['x-api-key'] = connection.apiKey;
@@ -517,18 +585,17 @@ async function generateAnthropic({ connection, request, signal, onChunk, onPost,
   let emitted = false;
   let lastStatus = 0;
   async function attempt(bodyPayload, handleChunk) {
-    const response = await postStream(url, {
+    lastStatus = 0;
+    return requestProviderStream(url, {
       method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
-    }, { onPost });
-    lastStatus = response.status;
-    if (!response.ok) throw await httpError(response, connection.apiKey);
-    try {
-      return await consumeProviderStream(response, signal, connection.apiKey,
-        () => readAnthropic(response, handleChunk, onUsage, connection.apiKey));
-    } catch (error) {
-      await Promise.resolve().then(() => response.body?.cancel?.()).catch(() => {});
-      throw error;
-    }
+    }, {
+      apiKey: connection.apiKey, onPost, onTransportFailure, onChunk: handleChunk,
+      onResponseHeaders: (resHeaders, status) => { lastStatus = status; onResponseHeaders?.(resHeaders, status); },
+      canRetryStream, streamRetries, streamRetryDelay,
+    }, (response, emitChunk, providerIdle) => {
+      lastStatus = response.status;
+      return readAnthropic(response, emitChunk, { onUsage, apiKey: connection.apiKey, onPhase, signal, providerIdle });
+    });
   }
   try {
     return await attempt(payload, (chunk) => {
@@ -536,7 +603,7 @@ async function generateAnthropic({ connection, request, signal, onChunk, onPost,
       return onChunk(chunk);
     });
   } catch (error) {
-    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus, error)
+    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus || error?.status || 0, error)
       ? withoutForcedToolChoice(payload) : null;
     if (!fallback) throw error;
     return await attempt(fallback, onChunk);

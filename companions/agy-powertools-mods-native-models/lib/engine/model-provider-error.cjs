@@ -4,8 +4,13 @@
 const { redactErrorText } = require('./error-report.cjs');
 
 const REQUEST_ID_HEADERS = ['x-request-id', 'request-id', 'x-goog-request-id', 'x-ms-request-id', 'x-amzn-requestid'];
+const SYSTEM_ERROR_CODE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 class ModelProviderError extends Error {}
+
+function emptyModelOutputError() {
+  return Object.assign(new Error('The model returned no text or tool calls'), { code: 'MODEL_OUTPUT_EMPTY' });
+}
 
 function errorText(value, apiKey) {
   if (typeof value !== 'string') return '';
@@ -19,11 +24,15 @@ function identifier(value, apiKey) {
   return errorText(value, apiKey);
 }
 
+function systemCode(value, apiKey) {
+  return typeof value === 'string' && SYSTEM_ERROR_CODE.test(value) ? identifier(value, apiKey) : '';
+}
+
 function modelFailureMessage(error, apiKey) {
   if (error instanceof ModelProviderError) return error.message;
   const message = errorText(error?.message, apiKey) || '模型请求失败。';
   const cause = error?.cause;
-  const parts = [identifier(cause?.code, apiKey), errorText(cause?.message, apiKey)];
+  const parts = [systemCode(error?.code, apiKey), identifier(cause?.code, apiKey), errorText(cause?.message, apiKey)];
   return [message, ...new Set(parts.filter(part => part && !message.includes(part)))].join(' · ');
 }
 
@@ -35,6 +44,21 @@ function upstreamProblem(body) {
     problem = nested;
   }
   return problem;
+}
+
+function isTransientStreamProviderError(body) {
+  const problem = body && typeof body === 'object' ? upstreamProblem(body) : undefined;
+  if (!problem || typeof problem !== 'object') return false;
+  const code = typeof problem.code === 'string' ? problem.code.trim().toLowerCase() : '';
+  const type = typeof problem.type === 'string' ? problem.type.trim().toLowerCase() : '';
+  const isServerError = code === 'server_error' ? (!type || type === 'server_error') : (!code && type === 'server_error');
+  const isOverloaded = type === 'overloaded_error' || type === 'api_error' || code === 'overloaded_error' || code === 'api_error';
+  if (!isServerError && !isOverloaded) return false;
+  const message = typeof problem.message === 'string' ? problem.message : '';
+  if (/\b(?:HTTP\s+4\d\d|invalid_request_error|concurrency\s+limit|rate\s*limit|too\s+many\s+requests|quota|insufficient|unauthorized|forbidden)\b/i.test(message)) {
+    return false;
+  }
+  return true;
 }
 
 function withProviderDetails(error, response, body, apiKey, diagnostics = []) {
@@ -61,7 +85,13 @@ function withProviderDetails(error, response, body, apiKey, diagnostics = []) {
     if (value) extras.push(`${label}=${value}`);
   }
   if (description && !message.includes(description)) extras.push(description);
-  return Object.assign(new ModelProviderError([message, ...extras].join(' · ')), { code: error.code });
+  return Object.assign(new ModelProviderError([message, ...extras].join(' · ')), {
+    code: error.code,
+    ...(error.cause && { cause: error.cause }),
+    ...(error.transientStream === true && { transientStream: true }),
+    ...(error.transientStreamFailure === true && { transientStreamFailure: true }),
+    ...(error.downstreamFailure === true && { downstreamFailure: true }),
+  });
 }
 
 async function consumeProviderStream(response, signal, apiKey, consume) {
@@ -74,4 +104,7 @@ async function consumeProviderStream(response, signal, apiKey, consume) {
   }
 }
 
-module.exports = { consumeProviderStream, modelFailureMessage, upstreamProblem, withProviderDetails };
+module.exports = {
+  consumeProviderStream, emptyModelOutputError, modelFailureMessage, upstreamProblem,
+  isTransientStreamProviderError, withProviderDetails,
+};

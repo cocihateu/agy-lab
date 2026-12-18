@@ -1,9 +1,16 @@
 // Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
 'use strict';
 
+const { randomUUID } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
 const { setTimeout: sleep } = require('node:timers/promises');
+const {
+  postStream, createIdleDeadline, reportTransportFailure, isTransientStreamError,
+  STREAM_RETRIES, EMPTY_OUTPUT_RETRIES, RETRY_DELAY_MS,
+} = require('./provider-transport.cjs');
 const { withProviderDetails } = require('./model-provider-error.cjs');
 const { sseData, responseFrames } = require('./provider-stream.cjs');
+const { orderedJsonValue } = require('./canonical-json.cjs');
 
 // Plain HTTP is accepted only for hosts that cannot be reached over the public internet: this
 // machine, private and link-local addresses, and names that only a local resolver answers.
@@ -199,7 +206,7 @@ function toolsFor(request) {
         function: {
           name: declaration.name,
           ...(declaration.description ? { description: declaration.description } : {}),
-          parameters: toolParametersFor(declaration),
+          parameters: orderedJsonValue(toolParametersFor(declaration)),
         },
       });
     }
@@ -207,65 +214,29 @@ function toolsFor(request) {
   return declarations;
 }
 
-const CONNECT_RETRIES = 5;
-const CONNECT_RETRY_DELAY_MS = 1000;
-
-// The network error under undici's generic "fetch failed", e.g. "ECONNRESET: other side closed".
-function networkCause(error) {
-  const cause = error?.cause;
-  if (!cause) return '';
-  const code = cause.code || cause.name;
-  return [code, cause.message].filter(Boolean).filter((part, index, parts) => parts.indexOf(part) === index).join(': ');
-}
-
-// Node reports a connection closed during the TLS handshake as a plain ECONNRESET; only the message
-// tells it from a reset after the request was sent. "read ECONNRESET" stays ambiguous.
-const TLS_HANDSHAKE_CLOSED = 'Client network socket disconnected before secure TLS connection was established';
-
-function failedBeforeSending(cause) {
-  return cause.syscall === 'getaddrinfo' || cause.syscall === 'connect' || cause.code === 'UND_ERR_CONNECT_TIMEOUT'
-    || cause.message === TLS_HANDSHAKE_CLOSED;
-}
-
-// Retry connection failures with doubling delays only until the first HTTP response arrives.
-async function postStream(url, init, { fetch: send = fetch, delay = CONNECT_RETRY_DELAY_MS, avoidReplay = false, onPost } = {}) {
-  for (let attempt = 1; ; attempt += 1) {
-    onPost?.();
-    try {
-      return await send(url, init);
-    } catch (error) {
-      // Network failures carry a system or undici error code (ECONNRESET, ENOTFOUND,
-      // UND_ERR_SOCKET…); a refused redirect or bad URL has none and is never transient.
-      if (init.signal?.aborted || !(error instanceof TypeError) || typeof error.cause?.code !== 'string') throw error;
-      const cause = networkCause(error);
-      const message = cause ? `${error.message} (${cause})` : error.message;
-      // A reset or lost response may leave a generation running on the subscription server.
-      if (avoidReplay && !failedBeforeSending(error.cause)) {
-        throw new Error(`${message}。服务端可能已收到请求，本次未自动重发。`, { cause: error });
-      }
-      if (attempt > CONNECT_RETRIES) {
-        throw new Error(`${message}，已自动重试 ${CONNECT_RETRIES} 次`, { cause: error });
-      }
-      console.error(`[agy-lab] Model request failed before a response${cause ? ` (${cause})` : ''}; retry ${attempt}/${CONNECT_RETRIES}.`);
-      await sleep(delay * 2 ** (attempt - 1), undefined, { signal: init.signal });
-    }
-  }
-}
-
 const MAX_ERROR_BODY_BYTES = 16 * 1024;
+const ERROR_BODY_TIMEOUT_MS = 750;
 
-async function shortErrorBody(body) {
+async function shortErrorBody(body, signal) {
   if (!body) return '';
   const reader = body.getReader();
   const chunks = [];
   let bytes = 0;
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    void reader.cancel().catch(() => {});
+  };
+  const timer = setTimeout(cancel, ERROR_BODY_TIMEOUT_MS);
+  signal?.addEventListener('abort', cancel, { once: true });
+  if (signal?.aborted) cancel();
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, bytes).toString('utf8').trim();
+      if (done) return cancelled ? '' : Buffer.concat(chunks, bytes).toString('utf8').trim();
       bytes += value.byteLength;
       if (bytes > MAX_ERROR_BODY_BYTES) {
-        await reader.cancel();
+        cancel();
         return '';
       }
       chunks.push(value);
@@ -274,6 +245,8 @@ async function shortErrorBody(body) {
     // A failed error-body read still leaves the HTTP status and request ID.
     return '';
   } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
     reader.releaseLock();
   }
 }
@@ -283,13 +256,13 @@ function plainTextProblem(value) {
   return message && !'<{['.includes(message[0]) ? { message } : undefined;
 }
 
-async function readHttpProblem(response) {
+async function readHttpProblem(response, signal) {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   if (contentType === 'text/html' || contentType === 'application/xhtml+xml') {
-    await response.body?.cancel().catch(() => {});
+    void response.body?.cancel().catch(() => {});
     return undefined;
   }
-  const text = await shortErrorBody(response.body);
+  const text = await shortErrorBody(response.body, signal);
   if (!text) return undefined;
   try {
     return JSON.parse(text);
@@ -299,8 +272,8 @@ async function readHttpProblem(response) {
 }
 
 // Keeps a bounded provider explanation and selected fields, regardless of response framing.
-async function httpError(response, apiKey, formatError) {
-  const body = await readHttpProblem(response);
+async function httpError(response, apiKey, formatError, signal) {
+  const body = await readHttpProblem(response, signal);
   const error = formatError
     ? formatError(body, response.status)
     : new Error(`Model provider returned HTTP ${response.status}`);
@@ -308,21 +281,122 @@ async function httpError(response, apiKey, formatError) {
   return withProviderDetails(error, response, problem, apiKey);
 }
 
+async function requestProviderStream(url, init, {
+  apiKey, formatError, onTransportFailure, onResponseHeaders, onChunk, canRetryStream, onPost,
+  streamRetries = STREAM_RETRIES, emptyOutputRetries = EMPTY_OUTPUT_RETRIES, streamRetryDelay = RETRY_DELAY_MS, ...transport
+}, consume) {
+  // Losing the headers and losing the response body can both follow a billable generation.
+  const retryBudget = { postSend: 0 };
+  let emptyRetries = 0;
+  let emitted = false;
+  async function emitChunk(chunk) {
+    emitted = true;
+    try {
+      return await onChunk(chunk);
+    } catch (error) {
+      if (error && typeof error === 'object') error.downstreamFailure = true;
+      throw error;
+    }
+  }
+  for (;;) {
+    let providerIdle;
+    const response = await postStream(url, init, {
+      ...transport, delay: streamRetryDelay, onTransportFailure, canRetryStream, retryBudget, postSendRetriesLimit: streamRetries,
+      onPost() {
+        providerIdle = createIdleDeadline();
+        onPost?.();
+      },
+    });
+    onResponseHeaders?.(response.headers, response.status);
+    const started = performance.now();
+    if (!response.ok) {
+      const error = await httpError(response, apiKey, formatError, init.signal);
+      init.signal?.throwIfAborted();
+      reportTransportFailure(onTransportFailure, { stage: 'http_response', started, httpStatus: response.status });
+      throw error;
+    }
+    try {
+      if (!response.body) {
+        throw Object.assign(new Error('The model provider returned an empty response · format=empty · end=EOF'), { transientStream: true });
+      }
+      return await consume(response, emitChunk, providerIdle);
+    } catch (error) {
+      await Promise.resolve().then(() => response.body?.cancel?.()).catch(() => {});
+      init.signal?.throwIfAborted();
+      const emptyOutput = error?.downstreamFailure !== true && error?.code === 'MODEL_OUTPUT_EMPTY';
+      const transient = !emptyOutput && isTransientStreamError(error) &&
+        !isUnsupportedForcedToolChoiceError(response.status, error);
+      const canRetry = retryBudget.postSend < streamRetries && (canRetryStream?.() ?? !emitted);
+      let retry;
+      if (canRetry && transient) retry = 'stream_reset';
+      else if (canRetry && emptyOutput && emptyRetries < emptyOutputRetries) retry = 'empty_output';
+      if (!error?.downstreamFailure) {
+        reportTransportFailure(onTransportFailure, { stage: 'response_stream', started, error, httpStatus: response.status, retry });
+      }
+      if (!retry) {
+        const failure = withProviderDetails(error, response, undefined, apiKey);
+        if (transient) failure.transientStreamFailure = true;
+        throw failure;
+      }
+      if (emptyOutput) emptyRetries++;
+      const attempt = ++retryBudget.postSend;
+      console.error(`[agy-lab] Model stream failed before output; retry=${retry} attempt=${attempt}.`);
+      await sleep(streamRetryDelay * 2 ** (attempt - 1), undefined, { signal: init.signal });
+    }
+  }
+}
+
 const XAI_ORIGIN = 'https://api.x.ai';
+const OPENCODE_HOST = 'opencode.ai';
+const OPENROUTER_HOST = 'openrouter.ai';
 // Gateways that pool accounts, such as Magpie, name the caller by the first word of its
 // User-Agent; Node's own ("node") read as an unnamed script.
 const USER_AGENT = 'agy-lab';
 
+function isHttpsHost(baseUrl, domain) {
+  if (!baseUrl) return false;
+  try {
+    const url = baseUrl instanceof URL ? baseUrl : new URL(baseUrl);
+    return url.protocol === 'https:' &&
+      (url.hostname === domain || url.hostname.endsWith(`.${domain}`));
+  } catch {
+    return false;
+  }
+}
+
+function isOpencodeUrl(baseUrl) {
+  return isHttpsHost(baseUrl, OPENCODE_HOST);
+}
+
+function isOpenRouterUrl(baseUrl) {
+  return isHttpsHost(baseUrl, OPENROUTER_HOST);
+}
+
 // Headers that say who calls and which conversation a call belongs to. `session` is a hash,
-// never the language server's own session ID. The subscription keeps its own client headers.
-// `x-session-id` lets gateways keep a conversation on one account and group its usage;
-// xAI keeps its prompt cache per server and routes a conversation by `x-grok-conv-id`.
+// never the language server's own session ID.
 function clientHeaders(connection, session) {
+  if (connection.authType === 'siwc') return session ? { 'session-id': session } : {};
   const headers = { 'user-agent': USER_AGENT };
   if (!session) return headers;
   headers['x-session-id'] = session;
-  if (new URL(connection.baseUrl).origin === XAI_ORIGIN) headers['x-grok-conv-id'] = session;
+  if (connection.wireApi === 'responses') headers['session-id'] = session;
+  let url;
+  try { url = new URL(connection.baseUrl); } catch {}
+  if (url?.origin === XAI_ORIGIN) headers['x-grok-conv-id'] = session;
+  if (url && isOpencodeUrl(url)) {
+    headers['x-opencode-session'] = session;
+    headers['x-session-affinity'] = session;
+  }
   return headers;
+}
+
+// OpenCode Go rejects conversation requests without `x-opencode-session` (400 MissingSessionID).
+function generationSession(connection, session) {
+  if (session) return session;
+  if (connection?.authType !== 'siwc' && isOpencodeUrl(connection?.baseUrl)) {
+    return `agy-lab-${randomUUID()}`;
+  }
+  return undefined;
 }
 
 function responseChunk(parts, finishReason) {
@@ -370,4 +444,38 @@ function withoutForcedToolChoice(payload) {
   return null;
 }
 
-module.exports = { isUnsupportedForcedToolChoiceError, withoutForcedToolChoice, normalizeBaseUrl, messagesFor, toolsFor, sseData, responseFrames, responseChunk, httpError, postStream, clientHeaders };
+function cleanResponseField(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+// Tracks the upstream model name and response ID across a stream so the language server records
+// them in gen_metadata (responseModel / response_id) instead of leaving them blank.
+function responseMetadataTracker(fallbackModel) {
+  let modelVersion = cleanResponseField(fallbackModel);
+  let responseId;
+  return {
+    observe(snapshot) {
+      if (!snapshot || typeof snapshot !== 'object') return;
+      const model = cleanResponseField(snapshot.model);
+      if (model) modelVersion = model;
+      const id = cleanResponseField(snapshot.id);
+      if (id) responseId = id;
+    },
+    attach(chunk) {
+      if (!modelVersion && !responseId) return chunk;
+      return {
+        ...chunk,
+        ...(modelVersion ? { modelVersion } : {}),
+        ...(responseId ? { responseId } : {}),
+      };
+    },
+  };
+}
+
+module.exports = {
+  isUnsupportedForcedToolChoiceError, withoutForcedToolChoice,
+  normalizeBaseUrl, messagesFor, toolsFor, sseData, responseFrames, responseChunk, responseMetadataTracker,
+  httpError, postStream, requestProviderStream, clientHeaders, generationSession, isOpenRouterUrl, isOpencodeUrl,
+};

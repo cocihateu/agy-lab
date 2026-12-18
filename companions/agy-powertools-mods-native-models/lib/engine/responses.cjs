@@ -1,8 +1,11 @@
 // Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
 'use strict';
 
-const { normalizeBaseUrl, messagesFor, toolsFor, httpError, postStream, clientHeaders, isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('./provider-wire.cjs');
-const { consumeProviderStream } = require('./model-provider-error.cjs');
+const {
+  normalizeBaseUrl, messagesFor, toolsFor, requestProviderStream, clientHeaders, generationSession, isOpencodeUrl,
+  isUnsupportedForcedToolChoiceError, withoutForcedToolChoice,
+} = require('./provider-wire.cjs');
+const { isOpenAIModel } = require('./reasoning.cjs');
 const { readResponses, signatureFrom } = require('./responses-output.cjs');
 
 // Only connections to providers other than OpenAI can choose Responses, so the choice marks them.
@@ -151,6 +154,10 @@ function requestFor(connection, request, effort, cache = {}, serviceTier) {
   if (!isCompatible(connection)) {
     payload.include = ['reasoning.encrypted_content'];
     if (cache.key) payload.prompt_cache_key = cache.key;
+  } else if (cache.key && isOpenAIModel(connection.model)) {
+    payload.prompt_cache_key = cache.key;
+  } else if (cache.session && isOpencodeUrl(connection.baseUrl)) {
+    payload.prompt_cache_key = cache.session;
   }
   if (effort) payload.reasoning = { effort };
   if (request.generationConfig?.maxOutputTokens != null) {
@@ -159,27 +166,35 @@ function requestFor(connection, request, effort, cache = {}, serviceTier) {
   return { ...payload, ...tools };
 }
 
-async function generateResponses({ connection, request, signal, onChunk, onPost, onUsage, reasoningEffort, serviceTier, cache }) {
+async function generateResponses({
+  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, serviceTier, cache,
+  canRetryStream, streamRetries, streamRetryDelay,
+}) {
   const openai = !isCompatible(connection);
   const url = normalizeBaseUrl(connection?.baseUrl) + '/responses';
   const payload = requestFor(connection, request, reasoningEffort, cache, serviceTier);
-  const headers = { 'content-type': 'application/json', accept: 'text/event-stream', ...clientHeaders(connection, cache?.session) };
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    ...clientHeaders(connection, generationSession(connection, cache?.session)),
+  };
   if (connection.apiKey) headers.authorization = `Bearer ${connection.apiKey}`;
   let emitted = false;
   let lastStatus = 0;
   async function attempt(bodyPayload, handleChunk) {
-    const response = await postStream(url, {
+    lastStatus = 0;
+    return await requestProviderStream(url, {
       method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
-    }, { avoidReplay: true, onPost });
-    lastStatus = response.status;
-    if (!response.ok) throw await httpError(response, connection.apiKey);
-    try {
-      return await consumeProviderStream(response, signal, connection.apiKey,
-        () => readResponses(response, handleChunk, { openai, apiKey: connection.apiKey, signal, onUsage }));
-    } catch (error) {
-      await Promise.resolve().then(() => response.body?.cancel?.()).catch(() => {});
-      throw error;
-    }
+    }, {
+      apiKey: connection.apiKey, avoidReplay: true, onPost, onTransportFailure,
+      onResponseHeaders: (resHeaders, status) => { lastStatus = status; onResponseHeaders?.(resHeaders, status); },
+      onChunk: handleChunk, canRetryStream, streamRetries, streamRetryDelay,
+    }, (response, emitChunk, providerIdle) => {
+      lastStatus = response.status;
+      return readResponses(response, emitChunk, {
+        openai, apiKey: connection.apiKey, signal, onUsage, onPhase, fallbackModel: connection.model, providerIdle,
+      });
+    });
   }
   try {
     return await attempt(payload, chunk => {
@@ -187,7 +202,7 @@ async function generateResponses({ connection, request, signal, onChunk, onPost,
       return onChunk(chunk);
     });
   } catch (error) {
-    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus, error)
+    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus || error?.status || 0, error)
       ? withoutForcedToolChoice(payload) : null;
     if (!fallback) throw error;
     return await attempt(fallback, onChunk);

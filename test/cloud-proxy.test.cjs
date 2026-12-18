@@ -1213,3 +1213,30 @@ test('desktop pairs each Google request with its own SSE across external turns w
   assert.equal(trace[1].matchedContents, 1);
   assert.equal(trace[2].firstChangedContent, 1);
 });
+
+test('suppliedAgent transport exposes resetIdleSockets and closes only idle keep-alive sockets', async context => {
+  const agent = new http.Agent({ keepAlive: true });
+  context.after(() => agent.destroy());
+  const { proxy, received } = await fixture(context, (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/plain' });
+    response.end('ok');
+  }, undefined, { agent });
+
+  const first = await fetch(proxy.url + '/v1internal:fetchAvailableModels', { method: 'POST', body: '{}' });
+  assert.equal(first.status, 200);
+  assert.equal(await first.text(), 'ok');
+  const idleSockets = Object.values(agent.freeSockets).flat();
+  assert.ok(idleSockets.length > 0);
+
+  const closed = idleSockets.map(socket => once(socket, 'close'));
+  assert.doesNotThrow(() => proxy.resetIdleSockets());
+  await Promise.all(closed);
+  for (const socket of idleSockets) assert.equal(socket.destroyed, true);
+  const remainingIdle = Object.values(agent.freeSockets).reduce((sum, list) => sum + list.length, 0);
+  assert.equal(remainingIdle, 0);
+
+  const second = await fetch(proxy.url + '/v1internal:fetchAvailableModels', { method: 'POST', body: '{}' });
+  assert.equal(second.status, 200);
+  assert.equal(await second.text(), 'ok');
+  assert.equal(received.length, 2);
+});

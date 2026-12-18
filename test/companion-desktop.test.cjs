@@ -118,6 +118,30 @@ test('watchHubContents triggers check on dom-ready/did-finish-load and ignores n
   assert.equal(checkCount, 2);
   assert.equal(hub.executed.length, 2);
 
+  // H2C loopback URLs (http://127.0.0.1:<port>/ used by Antigravity 2.41+/2.42.0) also trigger wakeups and title rewrite.
+  const h2cHub = new EventEmitter();
+  h2cHub.getURL = () => 'http://127.0.0.1:51973/';
+  h2cHub.executed = [];
+  h2cHub.executeJavaScript = async script => { h2cHub.executed.push(script); };
+  app.emit('web-contents-created', {}, h2cHub);
+
+  h2cHub.emit('dom-ready');
+  assert.equal(checkCount, 3);
+  assert.equal(h2cHub.executed.length, 1);
+
+  h2cHub.emit('did-finish-load');
+  assert.equal(checkCount, 4);
+  assert.equal(h2cHub.executed.length, 2);
+
+  const badScheme = new EventEmitter();
+  badScheme.getURL = () => 'ws://127.0.0.1:51973/';
+  badScheme.executed = [];
+  badScheme.executeJavaScript = async script => { badScheme.executed.push(script); };
+  app.emit('web-contents-created', {}, badScheme);
+  badScheme.emit('dom-ready');
+  assert.equal(checkCount, 4);
+  assert.equal(badScheme.executed.length, 0);
+
   app.emit('before-quit');
 });
 

@@ -161,7 +161,7 @@ def patch_mendel_bootstrap(source):
         fetch = m["fetch"]
         retry_code = (
             f'if({a}.agyLabRetryTimer){{clearTimeout({a}.agyLabRetryTimer);{a}.agyLabRetryTimer=null}}'
-            f'if(Object.keys({a}.experiments).length===0){{'
+            f'if(Object.keys({a}.experiments).length===0||({a}.isFlagsPending?.()??!1)){{'
             f'const agyNow=Date.now();'
             f'if(agyNow-({a}.agyLabLastEmptyAt||0)>6e4){a}.agyLabEmptyRetries=0;'
             f'{a}.agyLabLastEmptyAt=agyNow;'

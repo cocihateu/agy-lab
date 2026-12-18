@@ -31,7 +31,7 @@ function watchHubContents(contents) {
   const onLoad = () => {
     let url; try { url = new URL(contents.getURL()); } catch { return; }
     let port; try { port = require('../languageServer').getLsPort(); } catch { return; }
-    if (!port || url.protocol !== 'https:' || url.hostname !== '127.0.0.1' || url.port !== String(port)) return;
+    if (!port || !['http:', 'https:'].includes(url.protocol) || url.hostname !== '127.0.0.1' || url.port !== String(port)) return;
     triggerCheck();
     // A title compatible with Powertools' unchanged Hub detection.
     void Promise.resolve(contents.executeJavaScript(HUB_TITLE_SCRIPT))

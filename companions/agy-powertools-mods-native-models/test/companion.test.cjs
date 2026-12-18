@@ -328,3 +328,123 @@ test('companion unoffered-tools carries forward Anthropic thinking signature and
  assert.equal(hostParts[0].thoughtSignature,'sig-a');
  assert.equal(hostParts[1].thoughtSignature,'sig-b');
 });
+
+test('companion engine retries transient Chat/Responses/Anthropic stream failures, handles empty STOP, and preserves tool_use without content_block_stop',async t=>{
+ // 1. Build-release collect() includes provider-transport.cjs with zero external deps
+ const {collect}=await import(pathToFileURL(path.join(__dirname,'../scripts/build-release.mjs')));
+ const files=collect();
+ assert.ok(files.some(file=>file.path==='lib/engine/provider-transport.cjs'));
+
+ // 2. Chat Completions: retries SSE server_error before output, recovers trailer disconnect after finish_reason=stop
+ let chatAttempts=0;
+ const chatUrl=await server(t,async(req,res)=>{
+  await json(req);
+  chatAttempts++;
+  if(chatAttempts===1){
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   res.end('data: '+JSON.stringify({error:{code:'server_error',message:'Temporary backend overload'}})+'\n\n');
+   return;
+  }
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const payload=
+   'data: '+JSON.stringify({choices:[{index:0,delta:{content:'Recovered'}}]})+'\n\n'+
+   'data: '+JSON.stringify({choices:[{index:0,delta:{},finish_reason:'stop'}]})+'\n\n'+
+   'data: {"usage":';
+  await new Promise(resolve=>res.write(payload,resolve));
+  await new Promise(resolve=>setTimeout(resolve,15));
+  res.socket.destroy();
+ });
+ const chatChunks=[];
+ await generate({
+  connection:{baseUrl:chatUrl,model:'gpt-6',wireApi:'chat'},
+  request:{contents:[{role:'user',parts:[{text:'hi'}]}]},
+  signal:AbortSignal.timeout(5000),
+  streamRetryDelay:10,
+  onChunk:c=>chatChunks.push(c),
+ });
+ assert.equal(chatAttempts,2);
+ assert.match(JSON.stringify(chatChunks),/Recovered/);
+
+ // 3. Chat Completions: retries emptyModelOutputError (STOP with no text or tools)
+ let emptyAttempts=0;
+ const emptyChatUrl=await server(t,async(req,res)=>{
+  await json(req);
+  emptyAttempts++;
+  if(emptyAttempts===1){
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   res.end('data: '+JSON.stringify({choices:[{index:0,delta:{},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+   return;
+  }
+  chunk(res,'NonEmpty');
+ });
+ const emptyChunks=[];
+ await generate({
+  connection:{baseUrl:emptyChatUrl,model:'gpt-6',wireApi:'chat'},
+  request:{contents:[{role:'user',parts:[{text:'hi'}]}]},
+  signal:AbortSignal.timeout(5000),
+  streamRetryDelay:10,
+  onChunk:c=>emptyChunks.push(c),
+ });
+ assert.equal(emptyAttempts,2);
+ assert.match(JSON.stringify(emptyChunks),/NonEmpty/);
+
+ // 4. Responses: retries premature EOF before first output
+ let respAttempts=0;
+ const respUrl=await server(t,async(req,res)=>{
+  await json(req);
+  respAttempts++;
+  if(respAttempts===1){
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   res.end('data: '+JSON.stringify({type:'response.in_progress',response:{status:'in_progress'}})+'\n\n');
+   return;
+  }
+  responsesEvent(res,[{type:'message',role:'assistant',content:[{type:'output_text',text:'RespOK'}]}]);
+ });
+ const respChunks=[];
+ await generate({
+  connection:{baseUrl:respUrl,model:'gpt-6',wireApi:'responses'},
+  request:{contents:[{role:'user',parts:[{text:'hi'}]}]},
+  signal:AbortSignal.timeout(5000),
+  streamRetryDelay:10,
+  onChunk:c=>respChunks.push(c),
+ });
+ assert.equal(respAttempts,2);
+ assert.match(JSON.stringify(respChunks),/RespOK/);
+
+ // 5. Anthropic Messages: retries transient EOF before output & finalizes tool_use even if content_block_stop is omitted
+ let anthAttempts=0;
+ const anthUrl=await server(t,async(req,res)=>{
+  await json(req);
+  anthAttempts++;
+  if(anthAttempts===1){
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   res.end('event: message_start\ndata: '+JSON.stringify({type:'message_start',message:{usage:{input_tokens:5}}})+'\n\n');
+   return;
+  }
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const events=[
+   {type:'message_start',message:{usage:{input_tokens:5}}},
+   {type:'content_block_start',index:0,content_block:{type:'thinking',thinking:'plan'}},
+   {type:'content_block_delta',index:0,delta:{type:'signature_delta',signature:'sig-omit-stop'}},
+   {type:'content_block_start',index:1,content_block:{type:'tool_use',id:'toolu_omit',name:'read_sample',input:{}}},
+   {type:'content_block_delta',index:1,delta:{type:'input_json_delta',partial_json:'{"path":"x.js"}'}},
+   // Intentionally omit content_block_stop for both index 0 and index 1 before message_stop
+   {type:'message_delta',delta:{stop_reason:'tool_use'},usage:{output_tokens:9}},
+   {type:'message_stop'},
+  ];
+  res.end(events.map(e=>`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
+ });
+ const anthChunks=[];
+ await generate({
+  connection:{baseUrl:anthUrl,model:'claude-opus-5-5',wireApi:'anthropic',apiKey:'anth-key'},
+  request:{contents:[{role:'user',parts:[{text:'hi'}]}],tools:[{functionDeclarations:[{name:'read_sample',parameters:{type:'object'}}]}]},
+  signal:AbortSignal.timeout(5000),
+  streamRetryDelay:10,
+  onChunk:c=>anthChunks.push(c),
+ });
+ assert.equal(anthAttempts,2);
+ const anthCall=anthChunks.flatMap(c=>(c.candidates||[]).flatMap(cand=>cand.content?.parts||[])).find(p=>p.functionCall);
+ assert.equal(anthCall?.functionCall?.name,'read_sample');
+ assert.deepEqual(anthCall?.functionCall?.args,{path:'x.js'});
+ assert.ok(anthCall?.thoughtSignature);
+});
