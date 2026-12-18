@@ -717,6 +717,126 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
         self.assertEqual(result["loadingReason"], "Loading models")
         self.assertEqual(result["localReason"], "Local disabled")
 
+    def test_2420_provider_memo_deps_and_mendel_empty_flag_retry(self):
+        source = NATIVE_PICKER + MODERN_REQUEST
+        # Switch renderProvider() to 2.42.0's memoized context shape and verify with a real dep-checking useMemo.
+        old_provider = (
+            'function renderProvider(){\n'
+            '    const a={modelOptions:catalog,open:true,orchestratorPick:{model:current,select:v=>{current=v}},setSelectedModel:v=>{lastSelected=v},selectedModel:selected()};\n'
+            '    var b=a.setSelectedModel,c={},f=!1,g=!1,k=void 0,l=emptyMap,m=!0,n=roles,p=(0,F.useMemo)(()=>m?choices(a.modelOptions,"orchestrator",n):emptyArr,[m,a.modelOptions,n]),q=(0,F.useMemo)(()=>m?choices(a.modelOptions,"executor",n):emptyArr,[m,a.modelOptions,n]),r=p.length>0,t=(0,F.useMemo)(()=>pickDef(p,"orchestrator",n),[p,n]),v=(0,F.useMemo)(()=>p.length>0?buildIdx(p,k):emptyMap,[p,k]),w=[];\n'
+            '    const el=F.createElement(Provider.Provider,{value:{...a,setSelectedModel:b,customModels:[],supportsCustomModels:!1,showCustomModelHeader:!1,isModelListLoading:!1,groups:w,effortIndex:l,hideThinkingEffort:f,orchestratorPlanners:p,orchestratorExecutors:q,orchestratorPlannerIndex:v,orchestratorDefaultPlanner:t,bestOfNConfig:c}});\n'
+            '    providerCtx=el.props.value;'
+        )
+        new_provider = (
+            'function renderProvider(aIn,cIn,wIn){\n'
+            '    const a=aIn??{modelOptions:catalog,open:true,orchestratorPick:{model:current,select:v=>{current=v}},setSelectedModel:v=>{lastSelected=v},selectedModel:selected()};\n'
+            '    var b=a.setSelectedModel,c=cIn??{},f=!1,g=!1,k=void 0,l=emptyMap,m=!0,n=roles,p=(0,F.useMemo)(()=>m?choices(a.modelOptions,"orchestrator",n):emptyArr,[m,a.modelOptions,n]),q=(0,F.useMemo)(()=>m?choices(a.modelOptions,"executor",n):emptyArr,[m,a.modelOptions,n]),r=p.length>0,t=(0,F.useMemo)(()=>pickDef(p,"orchestrator",n),[p,n]),v=(0,F.useMemo)(()=>p.length>0?buildIdx(p,k):emptyMap,[p,k]),w=wIn??[];\n'
+            '    var d=(0,F.useMemo)(()=>({groups:w,modelOptions:a.modelOptions,selectedModel:a.selectedModel,setSelectedModel:b,effortIndex:l,hideThinkingEffort:f,orchestratorPlanners:p,orchestratorExecutors:q,orchestratorPlannerIndex:v,orchestratorDefaultPlanner:t,orchestratorPick:a.orchestratorPick,hasModelIcons:!1,bestOfNConfig:c}),[w,a.modelOptions,a.selectedModel,b,l,f,p,q,v,t,a.orchestratorPick,c]);\n'
+            '    providerCtx=d;'
+        )
+        self.assertIn(old_provider, source)
+        source = source.replace(old_provider, new_provider, 1)
+        mendel_fixture = (
+            'function opa(a,b){var c=Object.keys(a);return c.length!==Object.keys(b).length?!1:c.every(d=>a[d]===b[d])}'
+            'let mendelCalls=0,mendelResponses=[{},{},{"enable-orchestrator-model-selection":{disabled:!1}}];'
+            'async function ppa(){return mendelResponses[Math.min(mendelCalls++,mendelResponses.length-1)]}'
+            'const scheduled=[];'
+            'const origSetTimeout=globalThis.setTimeout,origClearTimeout=globalThis.clearTimeout;'
+            'globalThis.setTimeout=(fn,ms)=>{const id={fn,ms,cleared:!1};scheduled.push(id);return id};'
+            'globalThis.clearTimeout=id=>{if(id)id.cleared=!0};'
+            'async function spa(a){var b=x=>x,c=x=>x;try{let g=++a.fetchSeq,h=c(await b(ppa(a.lsClient)));'
+            'if(!(h===void 0||g<a.appliedFetchSeq)){a.appliedFetchSeq=g;var d=a.loaded,f=!(a.isFlagsPending?.()??!1);'
+            'a.loaded=f;a.flagOverrideSync.retry();d===f&&opa(a.experiments,h)||a.stateProvider.setState(h)}}finally{b()}}'
+            'function tpa(a){upa(a);a.pollTimer=setInterval(()=>{spa(a)},3E5)}'
+            'function upa(a){a.pollTimer!==null&&(clearInterval(a.pollTimer),a.pollTimer=null)}'
+        )
+        patched = patch_source(source + mendel_fixture)
+        self.assertIn(",t,agyLabShowRoles,agyLabDefExec,agyLabExecIdx,a.orchestratorPick", patched)
+        self.assertIn("agyLabEmptyRetries", patched)
+        result = run_renderer(patched, """
+            // 1. Verify memoized provider recomputes when only agyLabShowRoles flips (pref change with empty roles).
+            let memoSlots = [];
+            let slotIdx = 0;
+            F.useMemo = (fn, deps) => {
+                const idx = slotIdx++;
+                const prev = memoSlots[idx];
+                if (prev && prev.deps.length === deps.length && prev.deps.every((v, i) => Object.is(v, deps[i]))) {
+                    return prev.value;
+                }
+                const value = fn();
+                memoSlots[idx] = {deps: [...deps], value};
+                return value;
+            };
+            const stableEmptyOpts = [];
+            const stablePick = {model: 0, select: () => {}};
+            const stableSelected = {modelId: 'coordinator', value: 900, label: 'Orchestrator'};
+            const stableSetSelected = () => {};
+            const stableBestOfN = {};
+            const stableGroups = [];
+            // Verify with a real dependency-checking useMemo where every original dep stays identical
+            // (same modelOptions/selectedModel/pick/planners/executors/indexes) and ONLY agyLabShowRoles flips.
+            const stableInput = {
+                modelOptions: stableEmptyOpts,
+                open: true,
+                orchestratorPick: stablePick,
+                setSelectedModel: stableSetSelected,
+                selectedModel: stableSelected,
+            };
+            let firstCtx, secondCtx;
+            function renderStable(planPref) {
+                prefs = {orchestratorModel: planPref, orchestratorExecutorModel: 0};
+                catalog = stableEmptyOpts;
+                slotIdx = 0;
+                // Render through the exact patched renderProvider body with stable references.
+                return renderProvider(stableInput, stableBestOfN, stableGroups);
+            }
+            firstCtx = renderStable(0);
+            secondCtx = renderStable(532);
+
+            // 2. Verify Mendel empty-flag bootstrap retries with backoff until non-empty, and upa clears timer.
+            const states = [];
+            const provider = {
+                lsClient: {},
+                fetchSeq: 0,
+                appliedFetchSeq: 0,
+                loaded: false,
+                pollTimer: 1,
+                experiments: {},
+                flagOverrideSync: {retry() {}},
+                stateProvider: {setState(v) { provider.experiments = v; states.push(Object.keys(v)); }},
+            };
+            (async () => {
+                await spa(provider);
+                const delay1 = scheduled[0]?.ms ?? null;
+                await scheduled[0].fn();
+                const delay2 = scheduled[1]?.ms ?? null;
+                await scheduled[1].fn();
+                const scheduledAfterReady = scheduled.length;
+                // Trigger an empty fetch again and verify upa clears the pending retry timer.
+                mendelResponses.push({});
+                await spa(provider);
+                const pendingTimer = provider.agyLabRetryTimer;
+                upa(provider);
+                const clearedByUpa = Boolean(pendingTimer?.cleared) && provider.agyLabRetryTimer === null;
+                globalThis.setTimeout = origSetTimeout;
+                globalThis.clearTimeout = origClearTimeout;
+                console.log(JSON.stringify({
+                    showRolesChanged: [firstCtx.agyLabShowRoles, secondCtx.agyLabShowRoles],
+                    delay1,
+                    delay2,
+                    scheduledAfterReady,
+                    states,
+                    clearedByUpa,
+                }));
+            })();
+        """)
+        self.assertEqual(result["showRolesChanged"], [False, True])
+        self.assertEqual(result["delay1"], 1000)
+        self.assertEqual(result["delay2"], 2000)
+        self.assertEqual(result["scheduledAfterReady"], 2)
+        self.assertEqual(result["states"], [[], ["enable-orchestrator-model-selection"], []])
+        self.assertTrue(result["clearedByUpa"])
+
     def test_unknown_selection_persistence_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Unsupported runtime"):
             patch_source(NATIVE_PICKER)

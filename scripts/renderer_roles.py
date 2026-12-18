@@ -112,11 +112,82 @@ def patch_role_provider(source):
         ),
         "Orchestrator provider executor memos",
     )
-    return replace_one(
+    source = replace_one(
         source,
         rf'(?<![\w$])orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),(?=(?:hasModelIcons:{IDENT},)?bestOfNConfig:|orchestratorPick:{IDENT}\.orchestratorPick,hasModelIcons:)',
         r'orchestratorDefaultPlanner:\g<defPlan>,agyLabShowRoles,orchestratorDefaultExecutor:agyLabDefExec,orchestratorExecutorIndex:agyLabExecIdx,',
         "Orchestrator provider executor context",
+    )
+    # 2.42 memoizes the ModelSelectorProvider context value; keep injected values in its dependency list.
+    memo_deps = (
+        rf'(orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),agyLabShowRoles,'
+        rf'orchestratorDefaultExecutor:agyLabDefExec,orchestratorExecutorIndex:agyLabExecIdx,'
+        rf'[^}}]+?\}}\),\[[^\]]+?,(?P=defPlan))(?=,)'
+    )
+    if re.search(memo_deps, source):
+        source = replace_one(
+            source,
+            memo_deps,
+            r'\1,agyLabShowRoles,agyLabDefExec,agyLabExecIdx',
+            "Orchestrator provider executor context dependencies",
+        )
+    return source
+
+
+def patch_mendel_bootstrap(source):
+    # On cold startup the renderer can fetch Mendel flags before the language server finishes its
+    # initial cloud state refresh (which populates enable-orchestrator-model-selection). Without a
+    # short retry on an empty flag map, the UI waits for the 5-minute poll interval (3e5 ms).
+    pattern = (
+        rf'(?<![\w$])async function (?P<fetch>{IDENT})\((?P<a>{IDENT})\)\{{'
+        rf'(?P<head>var {IDENT}=[^;]+?;try\{{[^;]+?;if\([^{{}}]+?\)\{{[^{{}}]+?\.stateProvider\.setState\({IDENT}\)\}})'
+        rf'(?P<tail>\}}finally\{{[^}}]+?\}}\}})'
+        rf'function (?P<start>{IDENT})\((?P<pa>{IDENT})\)\{{(?P<stop>{IDENT})\((?P=pa)\);'
+        rf'(?P=pa)\.pollTimer=setInterval\(\(\)=>\{{\s*(?P=fetch)\((?P=pa)\)\s*\}},3E5\)\}}'
+    )
+    match = re.search(pattern, source)
+    if not match:
+        return source
+    stop_fn = match["stop"]
+    stop_pattern = (
+        rf'function {re.escape(stop_fn)}\((?P<a>{IDENT})\)\{{'
+        rf'(?P=a)\.pollTimer!==null&&\(clearInterval\((?P=a)\.pollTimer\),(?P=a)\.pollTimer=null\)\}}'
+    )
+    if not re.search(stop_pattern, source):
+        return source
+
+    def inject_retry(m):
+        a = m["a"]
+        fetch = m["fetch"]
+        retry_code = (
+            f'if({a}.agyLabRetryTimer){{clearTimeout({a}.agyLabRetryTimer);{a}.agyLabRetryTimer=null}}'
+            f'if(Object.keys({a}.experiments).length===0){{'
+            f'const agyNow=Date.now();'
+            f'if(agyNow-({a}.agyLabLastEmptyAt||0)>6e4){a}.agyLabEmptyRetries=0;'
+            f'{a}.agyLabLastEmptyAt=agyNow;'
+            f'const agyN=({a}.agyLabEmptyRetries??0)+1;'
+            f'if(agyN<=8&&{a}.pollTimer!==null){{'
+            f'{a}.agyLabEmptyRetries=agyN;'
+            f'{a}.agyLabRetryTimer=setTimeout(()=>{{{a}.agyLabRetryTimer=null;{fetch}({a})}},Math.min(1e3*2**(agyN-1),8e3))'
+            f'}}}}else {a}.agyLabEmptyRetries=0;'
+        )
+        return (
+            f'async function {fetch}({a}){{'
+            f'{m["head"]};{retry_code}{m["tail"]}'
+            f'function {m["start"]}({m["pa"]}){{{m["stop"]}({m["pa"]});'
+            f'{m["pa"]}.pollTimer=setInterval(()=>{{{fetch}({m["pa"]})}},3E5)}}'
+        )
+
+    source = replace_one(source, pattern, inject_retry, "Mendel bootstrap empty-flag retry")
+    return replace_one(
+        source,
+        stop_pattern,
+        lambda m: (
+            f'function {stop_fn}({m["a"]}){{'
+            f'{m["a"]}.pollTimer!==null&&(clearInterval({m["a"]}.pollTimer),{m["a"]}.pollTimer=null);'
+            f'{m["a"]}.agyLabRetryTimer&&(clearTimeout({m["a"]}.agyLabRetryTimer),{m["a"]}.agyLabRetryTimer=null)}}'
+        ),
+        "Mendel bootstrap retry timer cleanup",
     )
 
 
@@ -644,6 +715,7 @@ def patch_source(source):
         "Orchestrator role filter",
     )
     source = patch_picks(source)
+    source = patch_mendel_bootstrap(source)
     source = patch_effort_labels(source)
     source = patch_role_provider(source)
     source = patch_role_state(source)
