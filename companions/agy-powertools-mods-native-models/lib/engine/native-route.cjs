@@ -7,7 +7,7 @@
 const { once } = require('node:events');
 const { MODEL_PREFIX, injectCatalogue, resolveVariant } = require('./native-models.cjs');
 const { prefixShape, digest } = require('./prefix-shape.cjs');
-const { usesResponses, isOfficialOpenAI } = require('./reasoning.cjs');
+const { usesResponses, usesAnthropic, usesGemini, isOfficialOpenAI } = require('./reasoning.cjs');
 const { screenReply } = require('./unoffered-tools.cjs');
 const { modelFailureMessage } = require('./model-provider-error.cjs');
 const { cacheSample } = require('./provider-usage.cjs');
@@ -25,7 +25,10 @@ function writeError(response, status, message) {
 // and tools are largely the same across conversations and subagents, so one key per
 // connection and model lets a new conversation reuse the prefix an earlier one cached.
 function cacheKeyFor(connection, scopeId = connection.id) {
-  return `agy-lab-${digest(scopeId, connection.model)}`;
+  const identity = usesAnthropic(connection) || usesGemini(connection)
+    ? [scopeId, connection.model, connection.wireApi]
+    : [scopeId, connection.model];
+  return `agy-lab-${digest(...identity)}`;
 }
 
 function addReportedUsage(result, usage) {
@@ -91,10 +94,11 @@ async function cacheFor(connection, request, effort, stability, cacheScope, stab
   const plain = { request, cache: { key, session } };
   if (!stability) return plain;
   const serverLimitsTools = isOfficialOpenAI(connection) && usesResponses(connection, request, effort);
+  const ignorePlainThoughts = usesResponses(connection, request, effort) || usesAnthropic(connection) || usesGemini(connection);
   // A request without tools would be handed the whole list with nothing to restrict it.
   if (!serverLimitsTools && !request.tools?.length) return plain;
   const stable = await stability.apply(stabilityId, request, {
-    sessionId, describeUnavailable: !serverLimitsTools, planOnly: false,
+    sessionId, describeUnavailable: !serverLimitsTools, planOnly: false, ignorePlainThoughts,
   });
   if (!stable.allowedTools) return plain;
   return {

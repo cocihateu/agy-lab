@@ -22,9 +22,14 @@ const ANTHROPIC_ORIGIN = 'https://api.anthropic.com';
 const ANTHROPIC_VERSION = '2023-06-01';
 const DEFAULT_MAX_TOKENS = 16384;
 
+function anthropicBaseUrl(baseUrl) {
+  const normalized = normalizeBaseUrl(baseUrl);
+  const { pathname } = new URL(normalized);
+  return /\/v1$/i.test(pathname) ? normalized : `${normalized}/v1`;
+}
+
 function anthropicUrl(baseUrl) {
-  const base = normalizeBaseUrl(baseUrl);
-  return base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
+  return `${anthropicBaseUrl(baseUrl)}/messages`;
 }
 
 function isPlainObject(value) {
@@ -629,6 +634,8 @@ async function generateAnthropic({
 }
 
 module.exports = {
+  ANTHROPIC_VERSION,
+  anthropicBaseUrl,
   anthropicUrl,
   generateAnthropic,
   isGeminiModel,

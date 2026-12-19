@@ -2,7 +2,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { usesResponses, isOfficialOpenAI, isClaudeModel } = require('./reasoning.cjs');
+const { usesResponses, usesAnthropic, usesGemini, isOfficialOpenAI, isClaudeModel } = require('./reasoning.cjs');
 
 const {
   normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, responseMetadataTracker,
@@ -13,6 +13,7 @@ const { emptyModelOutputError, isTransientStreamProviderError, withProviderDetai
 const { isTransientStreamError } = require('./provider-transport.cjs');
 const { generateResponses } = require('./responses.cjs');
 const { generateAnthropic } = require('./anthropic.cjs');
+const { generateGemini } = require('./gemini.cjs');
 const { PLACEHOLDER_SIGNATURE } = require('./native-signatures.cjs');
 const { usageTracker } = require('./provider-usage.cjs');
 
@@ -175,8 +176,11 @@ async function generate(options) {
     connection, request, signal, onChunk, onPost, onTransportFailure, onUsage, onPhase, reasoningEffort, cache,
     canRetryStream, streamRetries, streamRetryDelay,
   } = options;
-  if (connection?.wireApi === 'anthropic') {
+  if (usesAnthropic(connection)) {
     return generateAnthropic(options);
+  }
+  if (usesGemini(connection)) {
+    return generateGemini(options);
   }
   if (usesResponses(connection, request, reasoningEffort)) {
     return generateResponses(options);

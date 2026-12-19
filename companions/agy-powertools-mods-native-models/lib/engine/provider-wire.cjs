@@ -93,7 +93,40 @@ function compactContent(parts) {
   return parts.map((part) => part.text).join('');
 }
 
-function messagesFor(request, historyUpdates = [], updateRole = 'user', stringifyToolValue = JSON.stringify) {
+const RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function baseMimeType(mime) {
+  return String(mime || '').split(';', 1)[0].trim().toLowerCase();
+}
+
+function parseDataImageUrl(url) {
+  if (typeof url !== 'string') return;
+  const match = /^data:([^;,]+);base64,(.+)$/i.exec(url);
+  if (!match) return;
+  const mime = baseMimeType(match[1]);
+  if (!RASTER_IMAGE_MIMES.has(mime)) return;
+  return { mimeType: mime, data: match[2] };
+}
+
+const toolSignatures = new WeakMap();
+const toolResults = new WeakMap();
+const unpairedToolNotes = new WeakSet();
+
+function toolCallSignature(call) {
+  return toolSignatures.get(call);
+}
+
+function toolResultRecord(message) {
+  return toolResults.get(message);
+}
+
+function isUnpairedToolHistory(message) {
+  return unpairedToolNotes.has(message);
+}
+
+function messagesFor(request, historyUpdates = [], updateRole = 'user', options = JSON.stringify) {
+  const stringifyToolValue = typeof options === 'function' ? options : (options?.stringifyToolValue || JSON.stringify);
+  const ignorePlainThoughts = typeof options === 'object' && options?.ignorePlainThoughts === true;
   const messages = [];
   const pendingCalls = [];
   const pendingUserParts = [];
@@ -113,7 +146,9 @@ function messagesFor(request, historyUpdates = [], updateRole = 'user', stringif
     const [call] = pendingCalls.splice(position, 1);
     const value = result.response;
     const content = typeof value === 'string' ? value : stringifyToolValue(value ?? {});
-    messages.push({ role: 'tool', tool_call_id: call.id, content });
+    const message = { role: 'tool', tool_call_id: call.id, content };
+    toolResults.set(message, { name: call.name, hostId: call.hostId ?? call.id, response: value ?? {} });
+    messages.push(message);
     if (result.parts?.length) pendingUserParts.push(...contentParts(result.parts));
   }
 
@@ -156,10 +191,14 @@ function messagesFor(request, historyUpdates = [], updateRole = 'user', stringif
           const { name, args, id } = part.functionCall;
           if (!name) throw new Error('A tool call in the conversation has no name');
           const callId = id || `call_history_${++callNumber}`;
-          calls.push({ id: callId, type: 'function', function: { name, arguments: stringifyToolValue(args ?? {}) } });
-          pendingCalls.push({ id: callId, name });
+          const wireCall = { id: callId, type: 'function', function: { name, arguments: stringifyToolValue(args ?? {}) } };
+          if (typeof part.thoughtSignature === 'string' && part.thoughtSignature) {
+            toolSignatures.set(wireCall, part.thoughtSignature);
+          }
+          calls.push(wireCall);
+          pendingCalls.push({ id: callId, hostId: id, name });
         } else if (part.thought && typeof part.text === 'string') {
-          thought.push(part.text);
+          if (!ignorePlainThoughts) thought.push(part.text);
         } else if ((part.thought || typeof part.thoughtSignature === 'string') &&
                    Object.keys(part).every(key => key === 'thought' || key === 'thoughtSignature')) {
           // Gemini may emit a redacted thought or standalone thoughtSignature part without text.
@@ -478,4 +517,5 @@ module.exports = {
   isUnsupportedForcedToolChoiceError, withoutForcedToolChoice,
   normalizeBaseUrl, messagesFor, toolsFor, sseData, responseFrames, responseChunk, responseMetadataTracker,
   httpError, postStream, requestProviderStream, clientHeaders, generationSession, isOpenRouterUrl, isOpencodeUrl,
+  isPlainObject, parseDataImageUrl, toolCallSignature, toolResultRecord, isUnpairedToolHistory,
 };

@@ -610,3 +610,89 @@ test('companion proxyFetch routes remote endpoints through HTTP_PROXY while bypa
  process.env.NO_PROXY='model.internal';
  assert.deepEqual(await resolveProxyForUrl('http://model.internal/v1/models'),{type:'direct'});
 });
+
+test('v1.3.11 sync: Gemini REST generation, Anthropic/Gemini discovery, provider icons, reasoning efforts, and manual save',async t=>{
+ const {discoverModels}=require('../lib/engine/model-discovery.cjs');
+ const {generate}=require('../lib/engine/provider.cjs');
+ const {iconDetailsFor}=require('../lib/engine/native-model-icons.cjs');
+ const {effortsFor,WIRE_APIS,needsGeminiThoughtSignature}=require('../lib/engine/reasoning.cjs');
+ const {geminiSignatureFrom}=require('../lib/engine/gemini-output.cjs');
+ const {createConnectionsStore}=require('../lib/connections.cjs');
+ const {createApi}=require('../lib/api.cjs');
+ const {SlotTable,injectCatalogue}=require('../lib/engine/native-models.cjs');
+
+ assert.deepEqual([...WIRE_APIS],['chat','responses','anthropic','gemini']);
+ assert.deepEqual(effortsFor({model:'gemini-helium'}),['minimal','low','medium','high','xhigh']);
+ assert.deepEqual(effortsFor({model:'gemini-4-helium'}),['minimal','low','medium','high','xhigh']);
+ assert.deepEqual(effortsFor({model:'gemini-3.1-pro'}),['low','medium','high']);
+ assert.deepEqual(effortsFor({model:'gemini-3-pro'}),['low','high']);
+ assert.equal(needsGeminiThoughtSignature('gemini-helium'),true);
+ assert.deepEqual(effortsFor({model:'claude-sonnet-4-6',wireApi:'anthropic'}),['low','medium','high','max']);
+
+ const claudeIcon=iconDetailsFor({model:'claude-sonnet-4-6',baseUrl:'https://example.invalid'});
+ const geminiIcon=iconDetailsFor({model:'gemini-2.5-pro',baseUrl:'https://example.invalid'});
+ const deepseekIcon=iconDetailsFor({model:'deepseek-v4',baseUrl:'https://example.invalid'});
+ assert.ok(claudeIcon?.uri?.startsWith('data:image/svg+xml;base64,'));
+ assert.ok(geminiIcon?.uri?.startsWith('data:image/svg+xml;base64,'));
+ assert.ok(deepseekIcon?.uri?.startsWith('data:image/svg+xml;base64,'));
+
+ const received=[];
+ const base=await server(t,async(req,res)=>{
+  let body='';for await(const c of req)body+=c;
+  received.push({url:req.url,headers:req.headers,body});
+  if(req.url.startsWith('/v1/models?limit=')){
+   res.writeHead(200,{'content-type':'application/json'});
+   res.end(JSON.stringify({data:[{id:'claude-sonnet-4-6',max_input_tokens:200000}],has_more:false}));
+   return;
+  }
+  if(req.url.startsWith('/v1beta/models?pageSize=')){
+   res.writeHead(200,{'content-type':'application/json'});
+   res.end(JSON.stringify({models:[{name:'models/gemini-2.5-pro',inputTokenLimit:1048576,supportedGenerationMethods:['generateContent']}]}));
+   return;
+  }
+  if(req.url.includes('/v1beta/models/gemini-2.5-pro:streamGenerateContent')){
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   res.end('data: '+JSON.stringify({
+    modelVersion:'gemini-2.5-pro',
+    responseId:'resp_gem_1',
+    candidates:[{index:0,content:{role:'model',parts:[{text:'thinking...',thought:true},{functionCall:{id:'c1',name:'ping',args:{ok:true}},thoughtSignature:'sig-abc'}]},finishReason:'STOP'}],
+    usageMetadata:{promptTokenCount:10,candidatesTokenCount:5,thoughtsTokenCount:3,totalTokenCount:18},
+   })+'\n\n');
+   return;
+  }
+  res.writeHead(404);res.end('{}');
+ });
+ const origin=base.replace(/\/v1$/,'');
+
+ const anthModels=await discoverModels({baseUrl:origin,apiKey:'ak-test',wireApi:'anthropic'},AbortSignal.timeout(5000));
+ assert.deepEqual(anthModels.map(m=>m.id),['claude-sonnet-4-6']);
+ assert.equal(received.at(-1).headers['x-api-key'],'ak-test');
+
+ const gemModels=await discoverModels({baseUrl:origin,apiKey:'gk-test',wireApi:'gemini'},AbortSignal.timeout(5000));
+ assert.deepEqual(gemModels.map(m=>m.id),['gemini-2.5-pro']);
+ assert.equal(received.at(-1).headers['x-goog-api-key'],'gk-test');
+
+ const chunks=[];
+ await generate({
+  connection:{baseUrl:origin,apiKey:'gk-test',model:'gemini-2.5-pro',wireApi:'gemini'},
+  request:{contents:[{role:'user',parts:[{text:'hello'}]}]},
+  reasoningEffort:'high',
+  signal:AbortSignal.timeout(5000),
+  onChunk:c=>chunks.push(c),
+ });
+ const callPart=chunks.flatMap(c=>c.candidates?.[0]?.content?.parts||[]).find(p=>p.functionCall);
+ assert.ok(callPart);
+ assert.equal(geminiSignatureFrom(callPart.thoughtSignature),'sig-abc');
+
+ const dir=temp(t);
+ const store=createConnectionsStore({dataDir:dir,encryption:{seal:v=>({format:'dpapi-v1',value:v}),open:r=>r.value}});
+ const api=createApi({store});
+ const saved=await api('POST','/api/save',{baseUrl:base,apiKey:'gk-test',wireApi:'gemini',models:[{id:'gemini-helium'}]});
+ assert.equal(saved.saved[0].wireApi,'gemini');
+ const savedAgain=await api('POST','/api/save',{sourceId:saved.sourceId,wireApi:'chat',models:[{id:'gemini-helium'}]});
+ assert.equal(savedAgain.saved[0].wireApi,'gemini','existing connection wireApi must not be overwritten by save');
+ const cat=injectCatalogue({models:{},agentModelSorts:[{groups:[{modelIds:[]}]}]},store.listConnections(),new SlotTable(path.join(dir,'slots.json')));
+ const heliumKey=Object.keys(cat.catalogue.models).find(k=>k.startsWith('agy-ext-'));
+ assert.ok(heliumKey);
+ assert.ok(cat.catalogue.models[heliumKey].iconDetails?.uri?.startsWith('data:image/svg+xml;base64,'));
+});

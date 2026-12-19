@@ -73,7 +73,9 @@ window.addEventListener('DOMContentLoaded', () => {
       ? 'Responses'
       : record.wireApi === 'anthropic'
         ? 'Anthropic Messages'
-        : 'Chat Completions';
+        : record.wireApi === 'gemini'
+          ? 'Google Gemini REST'
+          : 'Chat Completions';
     const effortCount = Array.isArray(record.efforts) ? record.efforts.length : 0;
     const contextInfo = record.discoveredContextTokens
       ? `上下文跟随服务 (${Math.round(record.discoveredContextTokens / 1000)}K)`
@@ -105,7 +107,7 @@ window.addEventListener('DOMContentLoaded', () => {
     label.maxLength = 200;
 
     const format = node('select');
-    for (const [value, title] of [['chat', 'Chat Completions'], ['responses', 'Responses'], ['anthropic', 'Anthropic Messages']]) {
+    for (const [value, title] of [['chat', 'Chat Completions'], ['responses', 'Responses'], ['anthropic', 'Anthropic Messages'], ['gemini', 'Google Gemini REST']]) {
       const option = node('option', title);
       option.value = value;
       format.append(option);
@@ -240,9 +242,10 @@ window.addEventListener('DOMContentLoaded', () => {
     if (sourceId && ($('api-key').value || $('source-name').value.trim())) {
       await saveSource();
     }
+    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : undefined;
     const result = await api('POST', '/api/discover', sourceId
-      ? { sourceId }
-      : { baseUrl: $('base-url').value, apiKey: $('api-key').value, name: $('source-name').value.trim() || undefined });
+      ? { sourceId, ...(wireApi ? { wireApi } : {}) }
+      : { baseUrl: $('base-url').value, apiKey: $('api-key').value, wireApi, name: $('source-name').value.trim() || undefined });
     if (result.sourceId && !sourceId) await refreshSources(result.sourceId);
     discovered = result.models || [];
     selected.clear();
@@ -348,8 +351,36 @@ window.addEventListener('DOMContentLoaded', () => {
     run(runDiscover);
   });
 
+  function toggleManualRow(force) {
+    const next = typeof force === 'boolean' ? force : $('manual-row').hidden;
+    $('manual-row').hidden = !next;
+    $('manual-toggle').setAttribute('aria-expanded', String(next));
+    if (next) $('manual-model-id').focus();
+  }
+
+  $('manual-toggle').addEventListener('click', () => toggleManualRow());
+  $('manual-existing-toggle').addEventListener('click', () => toggleManualRow());
+
+  $('manual-add').addEventListener('click', () => run(async () => {
+    const modelId = $('manual-model-id').value.trim();
+    if (!modelId) throw Error('请填写模型 ID。');
+    if (!sourceId && !$('base-url').reportValidity()) throw Error('请填写有效的接口根地址。');
+    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : undefined;
+    const payload = sourceId
+      ? { sourceId, ...(wireApi ? { wireApi } : {}), models: [{ id: modelId }] }
+      : { baseUrl: $('base-url').value, apiKey: $('api-key').value, name: $('source-name').value.trim() || undefined, wireApi, models: [{ id: modelId }] };
+    const result = await api('POST', '/api/save', payload);
+    $('manual-model-id').value = '';
+    $('api-key').value = '';
+    if (result.sourceId && !sourceId) await refreshSources(result.sourceId);
+    toggleManualRow(false);
+    await refresh();
+    changed();
+  }));
+
   $('save').addEventListener('click', () => run(async () => {
-    await api('POST', '/api/save', { sourceId, models: discovered.filter(m => selected.has(m.id)) });
+    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : undefined;
+    await api('POST', '/api/save', { sourceId, ...(wireApi ? { wireApi } : {}), models: discovered.filter(m => selected.has(m.id)) });
     $('api-key').value = '';
     resetDiscovery();
     await refresh();

@@ -3,13 +3,36 @@
 
 const { proxyFetch } = require('./proxy-transport.cjs');
 const { normalizeBaseUrl, clientHeaders } = require('./provider-wire.cjs');
+const { anthropicBaseUrl, ANTHROPIC_VERSION } = require('./anthropic.cjs');
+const { geminiBaseUrl } = require('./gemini.cjs');
 const { contextTokensOf } = require('./native-models.cjs');
 
 const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const DISCOVERY_MAX_PAGES = 10;
 
 function normalizeReasoningEfforts(value) {
   if (!Array.isArray(value)) return [];
-  return [...new Set(value.filter(item => REASONING_EFFORTS.includes(item)))];
+  return [...new Set(value
+    .map(item => (typeof item === 'string' ? item : (item && typeof item === 'object' && typeof item.effort === 'string' ? item.effort : '')))
+    .map(item => item.trim().toLowerCase())
+    .filter(effort => REASONING_EFFORTS.includes(effort)))];
+}
+
+function reportedReasoningEfforts(model) {
+  for (const value of [
+    model.supported_reasoning_efforts,
+    model.reasoning_efforts,
+    model.supported_reasoning_levels,
+    model.thinking?.levels,
+  ]) {
+    const efforts = normalizeReasoningEfforts(value);
+    if (efforts.length) return efforts;
+  }
+  return [];
+}
+
+function providerContextTokensOf(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 // Services name the context size differently: ChatGPT and OpenAI use `context_window`,
@@ -25,7 +48,84 @@ function reportedContext(model) {
   return contextTokens ? { contextTokens } : {};
 }
 
-async function discoverModels({ baseUrl, apiKey, authType }, signal) {
+async function discoverAnthropicModels({ baseUrl, apiKey }, signal) {
+  const models = new Map();
+  let afterId;
+  for (let page = 0; page < DISCOVERY_MAX_PAGES; page++) {
+    const url = new URL(`${anthropicBaseUrl(baseUrl.trim())}/models`);
+    url.searchParams.set('limit', '1000');
+    if (afterId) url.searchParams.set('after_id', afterId);
+    const headers = {
+      accept: 'application/json',
+      'anthropic-version': ANTHROPIC_VERSION,
+      ...clientHeaders({ baseUrl, wireApi: 'anthropic' }),
+    };
+    if (apiKey) headers['x-api-key'] = apiKey;
+    const response = await proxyFetch(url.href, { headers, signal, redirect: 'error' });
+    if (!response.ok) throw new Error(`获取模型失败：服务返回 HTTP ${response.status}`);
+    const result = await response.json();
+    if (!Array.isArray(result?.data)) throw new Error('服务返回的模型列表格式不受支持。');
+    for (const model of result.data) {
+      if (typeof model?.id !== 'string' || !model.id.trim() || model.id.length > 200 || models.has(model.id)) continue;
+      const reasoningEfforts = reportedReasoningEfforts(model);
+      const context = reportedContext(model);
+      const contextTokens = context.contextTokens ?? contextTokensOf(model.max_input_tokens);
+      models.set(model.id, {
+        id: model.id,
+        ...(reasoningEfforts.length ? { reasoningEfforts } : {}),
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+      });
+    }
+    if (!result.has_more || typeof result.last_id !== 'string' || !result.last_id || result.last_id === afterId) break;
+    afterId = result.last_id;
+  }
+  return [...models.values()].sort((left, right) => left.id.localeCompare(right.id, undefined, { numeric: true }));
+}
+
+async function discoverGeminiModels({ baseUrl, apiKey }, signal) {
+  const models = new Map();
+  let pageToken;
+  for (let page = 0; page < DISCOVERY_MAX_PAGES; page++) {
+    const url = new URL(`${geminiBaseUrl(baseUrl.trim())}/models`);
+    url.searchParams.set('pageSize', '1000');
+    if (pageToken) url.searchParams.set('pageToken', pageToken);
+    const headers = {
+      accept: 'application/json',
+      ...clientHeaders({ baseUrl, wireApi: 'gemini' }),
+    };
+    if (apiKey) headers['x-goog-api-key'] = apiKey;
+    const response = await proxyFetch(url.href, { headers, signal, redirect: 'error' });
+    if (!response.ok) throw new Error(`获取模型失败：服务返回 HTTP ${response.status}`);
+    const result = await response.json();
+    if (!Array.isArray(result?.models) ||
+        (result.models.length > 0 && result.models.every(model => typeof model?.name !== 'string'))) {
+      throw new Error('服务返回的模型列表格式不受支持。');
+    }
+    for (const model of result.models) {
+      if (typeof model?.name !== 'string') continue;
+      const id = model.name.trim().replace(/^models\//, '');
+      if (!id || id.length > 200 || models.has(id)) continue;
+      if (Array.isArray(model.supportedGenerationMethods) &&
+          !model.supportedGenerationMethods.some(method => method === 'generateContent' || method === 'streamGenerateContent')) {
+        continue;
+      }
+      const reasoningEfforts = reportedReasoningEfforts(model);
+      const contextTokens = contextTokensOf(model.inputTokenLimit) ?? providerContextTokensOf(model.inputTokenLimit);
+      models.set(id, {
+        id,
+        ...(reasoningEfforts.length ? { reasoningEfforts } : {}),
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+      });
+    }
+    if (typeof result.nextPageToken !== 'string' || !result.nextPageToken || result.nextPageToken === pageToken) break;
+    pageToken = result.nextPageToken;
+  }
+  return [...models.values()].sort((left, right) => left.id.localeCompare(right.id, undefined, { numeric: true }));
+}
+
+async function discoverModels({ baseUrl, apiKey, authType, wireApi }, signal) {
+  if (authType !== 'siwc' && wireApi === 'anthropic') return discoverAnthropicModels({ baseUrl, apiKey }, signal);
+  if (authType !== 'siwc' && wireApi === 'gemini') return discoverGeminiModels({ baseUrl, apiKey }, signal);
   const url = normalizeBaseUrl(baseUrl.trim()) + '/models';
   const headers = { accept: 'application/json', ...clientHeaders({ baseUrl, authType }) };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
@@ -36,9 +136,7 @@ async function discoverModels({ baseUrl, apiKey, authType }, signal) {
   const models = new Map();
   for (const model of result.data) {
     if (typeof model?.id !== 'string' || !model.id.trim() || models.has(model.id)) continue;
-    const reasoningEfforts = normalizeReasoningEfforts(
-      model.supported_reasoning_efforts ?? model.reasoning_efforts,
-    );
+    const reasoningEfforts = reportedReasoningEfforts(model);
     models.set(model.id, { id: model.id, ...(reasoningEfforts.length ? { reasoningEfforts } : {}), ...reportedContext(model) });
   }
   return [...models.values()].sort((left, right) => left.id.localeCompare(right.id, undefined, { numeric: true }));

@@ -113,13 +113,30 @@ function orderedToolPart(part) {
   return part;
 }
 
+function modelThoughtKind(part) {
+  if (part.thought && typeof part.text === 'string') return 'text';
+  if ((part.thought || typeof part.thoughtSignature === 'string') &&
+      Object.keys(part).every(key => key === 'thought' || key === 'thoughtSignature')) return 'standalone';
+}
+
+function upstreamModelParts(item, ignorePlainThoughts = false) {
+  if (item.role !== 'model') return item.parts || [];
+  return (item.parts || []).filter(part => {
+    if (part.functionCall || part.functionResponse) return true;
+    const thought = modelThoughtKind(part);
+    return !thought || (!ignorePlainThoughts && thought === 'text');
+  });
+}
+
 // Checkpoint the actual order-dependent parts of the history, matching the subscription
 // formatter's treatment of tool objects. Arrays, plain text and reasoning states keep their order.
-function historyKey(contents, length, normalizeToolJson) {
+function historyKey(contents, length, normalizeToolJson, ignorePlainThoughts = false) {
   const prefix = contents.slice(0, length);
-  return digest(normalizeToolJson
-    ? prefix.map(item => ({ ...item, parts: item.parts?.map(orderedToolPart) }))
-    : prefix);
+  if (!normalizeToolJson && !ignorePlainThoughts) return digest(prefix);
+  return digest(prefix.map(item => {
+    const parts = ignorePlainThoughts ? upstreamModelParts(item, true) : item.parts;
+    return { ...item, parts: normalizeToolJson ? parts?.map(orderedToolPart) : parts };
+  }));
 }
 
 function continues(mark, length, keyAt) {
@@ -163,7 +180,7 @@ function recordUpdate(history, length, keyAt, current) {
   history.updates.push({ after: length, text, mark, current });
 }
 
-function prepareInstructions(session, request, { planTools, unavailable, normalizeToolJson }) {
+function prepareInstructions(session, request, { planTools, unavailable, normalizeToolJson, ignorePlainThoughts = false }) {
   const { systemInstruction, contents = [] } = request;
   if (!session) {
     if (!unavailable.length) return { systemInstruction };
@@ -171,7 +188,7 @@ function prepareInstructions(session, request, { planTools, unavailable, normali
     return { systemInstruction: { ...systemInstruction, parts } };
   }
   const length = contents.length;
-  const keyAt = size => historyKey(contents, size, normalizeToolJson);
+  const keyAt = size => historyKey(contents, size, normalizeToolJson, ignorePlainThoughts);
   let history = session.history;
   if (history && !continues(history.updates.at(-1)?.mark ?? history.initial.mark, length, keyAt)) {
     if (!rewind(history, length, keyAt)) history = session.history = undefined;

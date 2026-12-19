@@ -19,7 +19,11 @@ function createApi({ store = createConnectionsStore(), engines = { discoverModel
       if (route === '/api/sources/save') return { source: store.saveSource(body) };
       if (route === '/api/sources/select') { store.selectSource(body.sourceId); return { selectedSourceId: body.sourceId }; }
       if (route === '/api/discover') {
-        const connection = body.sourceId ? store.getSourceConnection(body.sourceId) : body.connectionId ? store.getConnection(body.connectionId) : { baseUrl: body.baseUrl, apiKey: body.apiKey || '' };
+        const connection = body.sourceId
+          ? { ...store.getSourceConnection(body.sourceId), ...(body.wireApi ? { wireApi: body.wireApi } : {}) }
+          : body.connectionId
+            ? store.getConnection(body.connectionId)
+            : { baseUrl: body.baseUrl, apiKey: body.apiKey || '', ...(body.wireApi ? { wireApi: body.wireApi } : {}) };
         const models = await engines.discoverModels(connection, AbortSignal.timeout(20000));
         let sourceId = body.sourceId;
         if (sourceId) {
@@ -36,7 +40,14 @@ function createApi({ store = createConnectionsStore(), engines = { discoverModel
           ...(synced.updatedCount ? { restartRequired: true } : {})
         };
       }
-      if (route === '/api/save') return { saved: store.saveDiscoveredModels(body), restartRequired: true };
+      if (route === '/api/save') {
+        let sourceId = body.sourceId;
+        if (!sourceId && !body.connectionId && body.baseUrl) {
+          const source = store.saveSource({ baseUrl: body.baseUrl, apiKey: body.apiKey || '', name: body.name });
+          sourceId = source.id;
+        }
+        return { saved: store.saveDiscoveredModels({ ...body, ...(sourceId ? { sourceId } : {}) }), ...(sourceId ? { sourceId } : {}), restartRequired: true };
+      }
       if (route === '/api/update') return { connection: store.updateConnection(body), restartRequired: true };
       if (route === '/api/remove') return { ...store.removeConnection(body.id), restartRequired: true };
       if (route === '/api/probe-chat' || route === '/api/probe-tools') {

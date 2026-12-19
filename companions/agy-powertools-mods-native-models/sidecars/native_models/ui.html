@@ -35,11 +35,21 @@
       </div>
       <div class="ptmod-nm-actions-inline">
         <button id="edit-source-toggle" type="button">编辑连接</button>
+        <button id="manual-existing-toggle" type="button">手动添加</button>
         <button id="fetch-existing" type="button" class="ptmod-nm-primary">获取模型列表</button>
       </div>
     </div>
 
     <div id="source-fields">
+      <div class="ptmod-nm-field-row">
+        <label for="wire-api">接口格式</label>
+        <select id="wire-api">
+          <option value="chat">OpenAI Chat Completions</option>
+          <option value="responses">OpenAI Responses</option>
+          <option value="anthropic">Claude (Anthropic Messages)</option>
+          <option value="gemini">Google Gemini REST</option>
+        </select>
+      </div>
       <label>接口根地址
         <input id="base-url" type="url" autocomplete="off" placeholder="http://127.0.0.1:3425/v1">
       </label>
@@ -54,8 +64,17 @@
       <p id="saved-key" class="ptmod-nm-muted"></p>
       <div class="ptmod-nm-actions">
         <button id="discover" type="submit" class="ptmod-nm-primary">连接并获取模型</button>
+        <button id="manual-toggle" type="button" aria-expanded="false" aria-controls="manual-row">手动添加</button>
         <button id="save-source" type="button" class="ptmod-nm-primary" hidden>保存修改</button>
         <button id="cancel-edit" type="button" hidden>取消</button>
+      </div>
+    </div>
+
+    <div id="manual-row" class="ptmod-nm-field-row" hidden>
+      <label for="manual-model-id">模型 ID</label>
+      <div class="ptmod-nm-actions-inline">
+        <input id="manual-model-id" type="text" autocomplete="off" spellcheck="false" placeholder="例如 claude-sonnet-4-5 / gemini-2.5-pro">
+        <button id="manual-add" type="button" class="ptmod-nm-primary">添加</button>
       </div>
     </div>
 

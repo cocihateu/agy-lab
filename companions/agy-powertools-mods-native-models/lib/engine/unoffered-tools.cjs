@@ -7,6 +7,7 @@
 // same generation request.
 
 const { signatureFor: anthropicSignatureFor, signatureFrom: anthropicSignatureFrom } = require('./anthropic.cjs');
+const { geminiSignatureFor, geminiSignatureFrom } = require('./gemini-output.cjs');
 
 const RESPONSES_SIGNATURE_PREFIX = 'agy-openai-reasoning-v1:';
 
@@ -32,11 +33,15 @@ function carryForwardSignature(parts, kept, unoffered) {
   const keptPart = kept[firstKeptCallPos];
   const droppedAnth = anthropicSignatureFrom(droppedSig);
   const keptAnth = anthropicSignatureFrom(keptPart.thoughtSignature);
+  const droppedGem = geminiSignatureFrom(droppedSig);
+  const keptGem = geminiSignatureFrom(keptPart.thoughtSignature);
   let nextSig;
   if (droppedAnth && keptAnth) {
     if (droppedAnth.blocks.length > 0 && keptAnth.blocks.length === 0) {
       nextSig = anthropicSignatureFor(droppedAnth.blocks, keptAnth.callId);
     }
+  } else if (droppedGem) {
+    nextSig = geminiSignatureFor(keptGem || droppedGem);
   } else if (!keptPart.thoughtSignature) {
     nextSig = droppedSig;
   }

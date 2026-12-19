@@ -64,7 +64,7 @@ class PromptStability {
     });
   }
 
-  applyRequest(connectionId, request, { describeUnavailable = false, planOnly = false, sessionId = request.sessionId }) {
+  applyRequest(connectionId, request, { describeUnavailable = false, planOnly = false, ignorePlainThoughts = false, sessionId = request.sessionId }) {
     const offered = (request.tools || []).flatMap(group => group.functionDeclarations || []);
     if ((request.tools || []).some(group => !Array.isArray(group.functionDeclarations))) return { request };
     const planTools = offered.some(tool => tool.name === 'enter_plan_mode' || tool.name === 'exit_plan_mode');
@@ -95,7 +95,7 @@ class PromptStability {
     }
     const allowed = new Set(allowedTools);
     const unavailable = describeUnavailable ? tools.map(tool => tool.name).filter(name => !allowed.has(name)) : [];
-    const stable = prepareInstructions(session, request, { planTools, unavailable, normalizeToolJson: planOnly });
+    const stable = prepareInstructions(session, request, { planTools, unavailable, normalizeToolJson: planOnly, ignorePlainThoughts });
     return {
       request: {
         ...request, systemInstruction: stable.systemInstruction, toolConfig,

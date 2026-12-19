@@ -7,6 +7,7 @@ const { pluginDataDir } = require('./paths.cjs');
 const { createProfilesStore } = require('./profiles.cjs');
 const { DEFAULT_CONTEXT_TOKENS } = require('./engine/native-models.cjs');
 const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const WIRE_APIS = ['chat', 'responses', 'anthropic', 'gemini'];
 const MAX_BYTES = 2 * 1024 * 1024;
 
 function text(value, name, limit = 200) {
@@ -78,7 +79,7 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
       if (row.contextTokens !== undefined) contextSize(row.contextTokens);
       if (row.effortOverride !== undefined) efforts(row.effortOverride);
       if (row.reasoningEfforts !== undefined) efforts(row.reasoningEfforts);
-      if (row.wireApi && !['chat', 'responses', 'anthropic'].includes(row.wireApi)) throw new Error('接口格式无效。');
+      if (row.wireApi && !WIRE_APIS.includes(row.wireApi)) throw new Error('接口格式无效。');
       if (row.apiKeyEnv) envName(row.apiKeyEnv);
     }
     return rows;
@@ -170,6 +171,8 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
       let key = source?.key, apiKeyEnv = source?.apiKeyEnv;
       if (input.apiKeyEnv) { apiKeyEnv = envName(input.apiKeyEnv); key = undefined; }
       else if (input.apiKey) { key = encryption.seal(text(input.apiKey, 'API Key', 4096)); apiKeyEnv = undefined; }
+      const requestedWireApi = input.wireApi;
+      if (requestedWireApi !== undefined && !WIRE_APIS.includes(requestedWireApi)) throw new Error('接口格式无效。');
       const saved = [];
       const seen = new Set();
       for (const details of input.models) {
@@ -180,7 +183,10 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
           ((input.sourceId && item.sourceId === input.sourceId) || connectionSource(item).baseUrl === baseUrl) &&
           item.model === model
         );
-        if (!row) { row = { id: randomUUID(), model, baseUrl, label: model, wireApi: 'chat' }; rows.push(row); }
+        if (!row) {
+          row = { id: randomUUID(), model, baseUrl, label: model, wireApi: requestedWireApi || 'chat' };
+          rows.push(row);
+        }
         if (input.sourceId) row.sourceId = input.sourceId;
         if (input.label && input.models.length === 1) row.label = text(input.label, '模型名称');
         if (key !== undefined && !row.sourceId) row.key = key;
@@ -244,7 +250,7 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
         else row.effortOverride = efforts(input.effortOverride);
       }
       if (input.wireApi !== undefined) {
-        if (!['chat', 'responses', 'anthropic'].includes(input.wireApi)) throw new Error('接口格式无效。');
+        if (!WIRE_APIS.includes(input.wireApi)) throw new Error('接口格式无效。');
         row.wireApi = input.wireApi;
       }
       if (input.orchestratorOnly !== undefined) {
