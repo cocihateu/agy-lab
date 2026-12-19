@@ -48,6 +48,7 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: agy-lab
         run: |
+          npm ci --include=dev --ignore-scripts
           npm test
           python3 -m unittest discover -s test -p 'test_*.py'
       - name: Package independent companion

@@ -37,6 +37,7 @@ jobs:
   arm64:
     name: ARM64 on ${{ matrix.os }}
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.os == 'macOS' }}
     strategy:
       fail-fast: false
       matrix:

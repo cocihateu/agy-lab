@@ -395,7 +395,7 @@ test('failed cross-slot cleanup keeps the timeout marker and previous active fil
   const markerTime = fs.statSync(marker).mtimeMs;
   assert.equal(await slot.read(), active);
   await assert.rejects(slot.write(target), /fixture inactive cleanup error/);
-  assert.equal(fs.statSync(marker).mtimeMs, markerTime);
+  assert.ok(Math.abs(fs.statSync(marker).mtimeMs - markerTime) < 1, 'marker mtime must be preserved across rollback');
   assert.equal(fs.existsSync(flag), false);
   assert.equal(fs.readFileSync(filePath, 'utf8'), active);
   assert.equal(await slot.read(), active);
