@@ -4,7 +4,7 @@
 
 AGY Lab provides a standalone **Antigravity Desktop** edition and a standalone **`agy-lab` CLI**, letting you use third-party models in the native model picker and Orchestrator, and save and switch between multiple Google and ChatGPT accounts.
 
-- **Native Third-Party Models**: Connect OpenAI-compatible APIs and ChatGPT subscriptions (experimental) alongside official models in the same session, with reasoning levels, Fast / Ultra Fast speed variants, and per-conversation Orchestrator picks.
+- **Native Third-Party Models**: Connect OpenAI-compatible APIs (Chat Completions / Responses), Claude (Anthropic Messages), Google Gemini REST API, and ChatGPT subscriptions (experimental) alongside official models in the same session, with reasoning levels, Fast / Ultra Fast speed variants, and per-conversation Orchestrator picks.
 - **Multi-Account & Quotas**: Save and manually switch between multiple Google and ChatGPT accounts, with quota views in settings and the native indicator.
 - **Isolated by Default, Optional Sync**: Desktop Lab uses its own app ID (`com.local.agy-lab`), data directory, and `agy-lab://` callback; the CLI keeps its own config and sessions. Global rules and Skills are shared automatically, while conversations, projects, and global MCP can be synced optionally.
 

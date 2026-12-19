@@ -8,7 +8,7 @@ const { normalizeBaseUrl } = require('./provider-wire.cjs');
 const { REASONING_EFFORTS } = require('./model-discovery.cjs');
 const { SIWC_RESOURCE_URL } = require('./siwc.cjs');
 const { contextTokensOf } = require('./native-models.cjs');
-const { effortsFor } = require('./reasoning.cjs');
+const { effortsFor, WIRE_APIS, isOfficialOpenAI } = require('./reasoning.cjs');
 const { SUBSCRIPTION_SPEEDS, supportsSpeed } = require('./subscription-speed.cjs');
 const { withCliLock } = require('./cli-lock.cjs');
 
@@ -69,6 +69,13 @@ function parseConnection(value, index) {
     baseUrl: chatgpt ? SIWC_RESOURCE_URL : normalizeBaseUrl(value.baseUrl.trim()),
     ...(chatgpt ? { authType: 'siwc' } : {}),
   };
+  if (value.wireApi !== undefined && !WIRE_APIS.includes(value.wireApi)) {
+    throw invalid('的 wireApi 只支持 chat、responses、anthropic 或 gemini。');
+  }
+  if ((value.wireApi === 'anthropic' || value.wireApi === 'gemini') && isOfficialOpenAI(connection)) {
+    throw invalid('的官方 OpenAI 地址不支持设置此 wireApi。');
+  }
+  if (value.wireApi && value.wireApi !== 'chat') connection.wireApi = value.wireApi;
   const speeds = {};
   for (const field of SPEED_FIELDS) {
     if (value[field] === undefined) continue;
@@ -82,9 +89,6 @@ function parseConnection(value, index) {
   if (value.apiKeyEnv !== undefined && (typeof value.apiKeyEnv !== 'string' ||
       !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.apiKeyEnv))) {
     throw invalid('的 apiKeyEnv 需为环境变量名。');
-  }
-  if (value.wireApi !== undefined && !['chat', 'responses'].includes(value.wireApi)) {
-    throw invalid('的 wireApi 只支持 chat 或 responses。');
   }
   if (value.contextTokens !== undefined && !contextTokensOf(value.contextTokens)) {
     throw invalid('的 contextTokens 需为 8000 至 10000000 的整数。');
@@ -104,7 +108,7 @@ function parseConnection(value, index) {
     ...speeds,
     ...(value.label !== undefined ? { label: value.label.trim() } : {}),
     ...(value.apiKeyEnv !== undefined ? { apiKeyEnv: value.apiKeyEnv } : {}),
-    ...(value.wireApi === 'responses' ? { wireApi: 'responses' } : {}),
+    ...(connection.wireApi && connection.wireApi !== 'chat' ? { wireApi: connection.wireApi } : {}),
     ...(value.contextTokens !== undefined ? { contextTokens: contextTokensOf(value.contextTokens) } : {}),
     ...(value.supportsImages !== undefined ? { supportsImages: value.supportsImages } : {}),
     ...(value.effortOverride !== undefined ? { effortOverride: [...value.effortOverride] } : {}),

@@ -8,7 +8,7 @@ const { performance } = require('node:perf_hooks');
 const { createNativeStream, writeError } = require('./native-stream.cjs');
 const { MODEL_PREFIX, injectCatalogue, resolveVariant } = require('./native-models.cjs');
 const { prefixShape, digest } = require('./prefix-shape.cjs');
-const { usesResponses, isOfficialOpenAI } = require('./reasoning.cjs');
+const { usesResponses, usesAnthropic, usesGemini, isOfficialOpenAI } = require('./reasoning.cjs');
 const { screenReply } = require('./unoffered-tools.cjs');
 const { modelFailureMessage } = require('./model-provider-error.cjs');
 const { requestServiceTier } = require('./subscription-speed.cjs');
@@ -28,6 +28,7 @@ function connectionScope(connection) {
     return connection.siwcAccountId ? `siwc:${connection.id}:${connection.siwcAccountId}` : connection.id;
   }
   const identity = [connection.id, normalizeBaseUrl(connection.baseUrl), connection.model, connection.apiKey || ''];
+  if (usesAnthropic(connection) || usesGemini(connection)) identity.push(connection.wireApi);
   return `api:${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`;
 }
 
@@ -140,12 +141,13 @@ async function cacheFor(connection, request, effort, stability, scope, requestTy
   if (!stability) return plain;
   const subscription = connection.authType === 'siwc';
   const responses = usesResponses(connection, request, effort);
+  const ignorePlainThoughts = responses || usesAnthropic(connection) || usesGemini(connection);
   const serverLimitsTools = !subscription && isOfficialOpenAI(connection) && responses;
   // A request without tools would be handed the whole list with nothing to restrict it,
   // unless a warm checkpoint reuses the active session's tool table with mode NONE.
   if (!serverLimitsTools && !request.tools?.length && requestType !== 'checkpoint') return plain;
   const stable = await stability.apply(stabilityId, request, {
-    sessionId, requestType, describeUnavailable: !serverLimitsTools, ignorePlainThoughts: responses,
+    sessionId, requestType, describeUnavailable: !serverLimitsTools, ignorePlainThoughts,
   });
   if (!stable.allowedTools) return plain;
   return {

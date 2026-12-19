@@ -4,7 +4,7 @@
 
 AGY Lab 提供独立运行的 **Antigravity 桌面版** 与 **终端命令 `agy-lab`**，可在原生模型选择器和 Orchestrator 中接入第三方模型，并支持保存和切换多个 Google 与 ChatGPT 账号。
 
-- **原生接入第三方模型**：支持 OpenAI 兼容 API 与 ChatGPT 订阅（实验性），可与官方模型同会话交替使用，支持推理档位、Fast / Ultra Fast 加速与单会话编排选择。
+- **原生接入第三方模型**：支持 OpenAI 兼容 API（Chat Completions / Responses）、Claude（Anthropic Messages）、Google Gemini REST API 与 ChatGPT 订阅（实验性），可与官方模型同会话交替使用，支持推理档位、Fast / Ultra Fast 加速与单会话编排选择。
 - **多账号与额度**：保存并手动切换多个 Google 和 ChatGPT 账号，在管理页及原生配额圆环查看额度。
 - **隔离运行、按需同步**：桌面版拥有独立标识（`com.local.agy-lab`）、数据目录与 `agy-lab://` 回调，CLI 独立存放配置与会话；全局规则和 Skills 默认共享，对话、项目与全局 MCP 可按需开启同步。
 
