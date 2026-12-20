@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { pluginDataDir } = require('./paths.cjs');
 const { createProfilesStore } = require('./profiles.cjs');
+const { acquireFileLock } = require('./file-lock.cjs');
 const { DEFAULT_CONTEXT_TOKENS } = require('./engine/native-models.cjs');
 const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const WIRE_APIS = ['chat', 'responses', 'anthropic', 'gemini'];
@@ -37,6 +38,40 @@ function envName(value) {
   if (typeof value !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(value)) throw new Error('API Key 环境变量名无效。');
   return value;
 }
+const MAX_OPEN_CACHE = 256;
+function createDpapiEncryption(runCrypt) {
+  const openCache = new Map();
+  function remember(cacheKey, secret) {
+    openCache.delete(cacheKey);
+    openCache.set(cacheKey, secret);
+    while (openCache.size > MAX_OPEN_CACHE) {
+      const oldest = openCache.keys().next().value;
+      if (oldest === undefined) break;
+      openCache.delete(oldest);
+    }
+  }
+  return {
+    seal: secret => {
+      const value = runCrypt('Protect', Buffer.from(secret).toString('base64'));
+      remember(`dpapi-v1:${value}`, secret);
+      return { format: 'dpapi-v1', value };
+    },
+    open: record => {
+      if (record?.format !== 'dpapi-v1' || typeof record.value !== 'string' || !record.value) {
+        throw new Error('凭据格式不受支持。');
+      }
+      const cacheKey = `${record.format}:${record.value}`;
+      if (openCache.has(cacheKey)) {
+        const cached = openCache.get(cacheKey);
+        remember(cacheKey, cached);
+        return cached;
+      }
+      const secret = Buffer.from(runCrypt('Unprotect', record.value), 'base64').toString('utf8');
+      remember(cacheKey, secret);
+      return secret;
+    },
+  };
+}
 function defaultEncryption() {
   function crypt(mode, input) {
     if (process.platform !== 'win32') throw new Error('此平台请使用 API Key 环境变量；不会明文保存密钥。');
@@ -49,13 +84,7 @@ function defaultEncryption() {
       }).trim();
     } catch { throw new Error('无法访问此用户的 DPAPI 密钥保护；可改用 API Key 环境变量。'); }
   }
-  return {
-    seal: secret => ({ format: 'dpapi-v1', value: crypt('Protect', Buffer.from(secret).toString('base64')) }),
-    open: record => {
-      if (record?.format !== 'dpapi-v1') throw new Error('凭据格式不受支持。');
-      return Buffer.from(crypt('Unprotect', record.value), 'base64').toString('utf8');
-    },
-  };
+  return createDpapiEncryption(crypt);
 }
 function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaultEncryption(), env = process.env } = {}) {
   if (!path.isAbsolute(dataDir)) throw new Error('模型数据目录必须是绝对路径。');
@@ -86,13 +115,7 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
   }
   function mutate(fn) {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    const lock = path.join(dataDir, 'connections.lock');
-    let fd;
-    try { fd = fs.openSync(lock, 'wx', 0o600); }
-    catch (error) {
-      if (error.code === 'EEXIST') throw new Error('另一个窗口正在保存模型配置，请稍后重试。');
-      throw error;
-    }
+    const releaseLock = acquireFileLock(path.join(dataDir, 'connections.lock'), '另一个窗口正在保存模型配置，请稍后重试。');
     const temporary = `${file}.${randomUUID()}.tmp`;
     try {
       const rows = read();
@@ -104,9 +127,8 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
       fs.renameSync(temporary, file);
       return result;
     } finally {
-      fs.closeSync(fd);
       fs.rmSync(temporary, { force: true });
-      fs.unlinkSync(lock);
+      releaseLock();
     }
   }
   const profiles = createProfilesStore({ dataDir, encryption, env, legacyRecords: read });
@@ -173,6 +195,7 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
       else if (input.apiKey) { key = encryption.seal(text(input.apiKey, 'API Key', 4096)); apiKeyEnv = undefined; }
       const requestedWireApi = input.wireApi;
       if (requestedWireApi !== undefined && !WIRE_APIS.includes(requestedWireApi)) throw new Error('接口格式无效。');
+      const effectiveWireApi = requestedWireApi || source?.wireApi || 'chat';
       const saved = [];
       const seen = new Set();
       for (const details of input.models) {
@@ -184,7 +207,7 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
           item.model === model
         );
         if (!row) {
-          row = { id: randomUUID(), model, baseUrl, label: model, wireApi: requestedWireApi || 'chat' };
+          row = { id: randomUUID(), model, baseUrl, label: model, wireApi: effectiveWireApi };
           rows.push(row);
         }
         if (input.sourceId) row.sourceId = input.sourceId;
@@ -270,4 +293,4 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
     describeConfiguration: () => ({ configured: read().length > 0, count: read().length, dataDir })
   };
 }
-module.exports = { createConnectionsStore };
+module.exports = { createConnectionsStore, createDpapiEncryption };

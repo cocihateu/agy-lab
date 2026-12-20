@@ -1,7 +1,7 @@
 // Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
 'use strict';
 
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const {
   normalizeBaseUrl,
   toolsFor,
@@ -11,16 +11,65 @@ const {
   requestProviderStream,
   clientHeaders,
   generationSession,
+  baseMimeType,
+  isTextInlineMime,
+  textAttachment,
   isUnsupportedForcedToolChoiceError,
   withoutForcedToolChoice,
 } = require('./provider-wire.cjs');
+const { isClaudeAdaptiveModel } = require('./reasoning.cjs');
 const { emptyModelOutputError, isTransientStreamProviderError, withProviderDetails } = require('./model-provider-error.cjs');
 const { usageTracker } = require('./provider-usage.cjs');
 
 const SIGNATURE_PREFIX = 'agy-anthropic-thinking-v1:';
 const ANTHROPIC_ORIGIN = 'https://api.anthropic.com';
 const ANTHROPIC_VERSION = '2023-06-01';
-const DEFAULT_MAX_TOKENS = 16384;
+const CACHE_CONTROL = Object.freeze({ type: 'ephemeral' });
+const TOOL_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const BUDGET_TOKENS = Object.freeze({
+  minimal: 1024, low: 4096, medium: 10240, high: 24576, xhigh: 32768, max: 49152,
+});
+
+function normalizedModel(model) {
+  return String(model || '').toLowerCase().split('/').pop();
+}
+
+function defaultMaxTokens(model) {
+  const name = normalizedModel(model);
+  if (/^claude-3[-.]5(?:[-.]|$)/.test(name)) return 8192;
+  if (/^claude-3(?:[-.]0)?-(?:opus|sonnet|haiku)(?:[-.]|$)/.test(name)) return 4096;
+  return 16384;
+}
+
+function isClaude46(model) {
+  const name = normalizedModel(model);
+  return /^claude-(?:opus|sonnet|haiku)-4[.-]6(?:[-.]|$)/.test(name) ||
+    /^claude-4[.-]6[.-](?:opus|sonnet|haiku)(?:[-.]|$)/.test(name);
+}
+
+function sanitizeToolId(id) {
+  const raw = typeof id === 'string' ? id : '';
+  if (TOOL_ID_PATTERN.test(raw)) return raw;
+  return 'toolu_' + createHash('sha256').update(raw).digest('hex').slice(0, 24);
+}
+
+function addRollingCacheControl(payload) {
+  if (payload.tools?.length) payload.tools.at(-1).cache_control = CACHE_CONTROL;
+  if (Array.isArray(payload.system) && payload.system.length) payload.system.at(-1).cache_control = CACHE_CONTROL;
+  let userTurns = 0;
+  for (let index = payload.messages.length - 1; index >= 0 && userTurns < 2; index--) {
+    const message = payload.messages[index];
+    if (message.role !== 'user' || !Array.isArray(message.content)) continue;
+    userTurns++;
+    for (let blockIndex = message.content.length - 1; blockIndex >= 0; blockIndex--) {
+      const block = message.content[blockIndex];
+      if (block.type === 'thinking' || block.type === 'redacted_thinking') continue;
+      block.cache_control = CACHE_CONTROL;
+      break;
+    }
+  }
+}
 
 function anthropicBaseUrl(baseUrl) {
   const normalized = normalizeBaseUrl(baseUrl);
@@ -142,11 +191,22 @@ function anthropicBlocks(parts) {
       if (part.text) blocks.push({ type: 'text', text: part.text });
       continue;
     }
-    if (part.inlineData?.mimeType?.startsWith('image/') && typeof part.inlineData.data === 'string') {
+    const { data, mimeType, displayName } = part.inlineData ?? {};
+    if (typeof data !== 'string') {
+      throw new Error('The selected provider does not support this message attachment');
+    }
+    const mime = baseMimeType(mimeType);
+    if (RASTER_IMAGE_MIMES.has(mime)) {
       blocks.push({
         type: 'image',
-        source: { type: 'base64', media_type: part.inlineData.mimeType, data: part.inlineData.data },
+        source: { type: 'base64', media_type: mime, data },
       });
+      continue;
+    }
+    if (isTextInlineMime(mime)) {
+      const text = textAttachment(data, mimeType);
+      const label = displayName ? `${displayName} (${mime})` : mime;
+      blocks.push({ type: 'text', text: `[${label}]\n${text}` });
       continue;
     }
     throw new Error('The selected provider does not support this message attachment');
@@ -229,7 +289,7 @@ function messagesForAnthropic(request, historyUpdates = [], systemUpdate, { seal
           if (!name) throw new Error('A tool call in the conversation has no name');
           const incomingId = id || `call_history_${++callNumber}`;
           const meta = signatureFrom(part.thoughtSignature);
-          const wireId = meta?.callId || incomingId;
+          const wireId = sanitizeToolId(meta?.callId || incomingId);
           const thinking = meta?.blocks;
           if (thinking?.length) {
             if (!sawCall) leadThinking.push(...thinking);
@@ -274,18 +334,13 @@ function requestFor(connection, request, reasoningEffort, cache = {}) {
   });
   const payload = {
     model: connection.model,
-    max_tokens: config.maxOutputTokens ?? DEFAULT_MAX_TOKENS,
+    max_tokens: config.maxOutputTokens ?? defaultMaxTokens(connection.model),
     messages,
     stream: true,
   };
   const system = systemTextFor(request);
   if (system) payload.system = system;
-  if (config.temperature != null) payload.temperature = config.temperature;
-  if (config.topP != null) payload.top_p = config.topP;
   if (config.stopSequences?.length) payload.stop_sequences = config.stopSequences;
-  if (reasoningEffort !== undefined && reasoningEffort !== 'none') {
-    payload.output_config = { effort: reasoningEffort };
-  }
 
   let tools = toolsFor(request).map(({ function: fn }) => ({
     name: fn.name,
@@ -306,6 +361,32 @@ function requestFor(connection, request, reasoningEffort, cache = {}) {
   } else if (calling?.mode && calling.mode !== 'AUTO') {
     throw new Error(`Unsupported tool calling mode: ${calling.mode}`);
   }
+  if (reasoningEffort !== undefined && reasoningEffort !== 'none' && calling?.mode !== 'ANY') {
+    if (isClaudeAdaptiveModel(connection.model)) {
+      payload.thinking = { type: 'adaptive', display: 'summarized' };
+      let effort = reasoningEffort === 'minimal' ? 'low' : reasoningEffort;
+      if (effort === 'xhigh' && isClaude46(connection.model)) effort = 'high';
+      payload.output_config = { effort };
+    } else if (/^claude(?:[-.]|$)/.test(normalizedModel(connection.model))) {
+      const budget = BUDGET_TOKENS[reasoningEffort] ?? BUDGET_TOKENS.low;
+      if (config.maxOutputTokens == null && payload.max_tokens <= budget) {
+        payload.max_tokens = budget + 8192;
+      }
+      if (payload.max_tokens > 1024) {
+        payload.thinking = {
+          type: 'enabled',
+          budget_tokens: Math.max(1024, Math.min(budget, payload.max_tokens - 1024)),
+        };
+      }
+    } else {
+      payload.output_config = { effort: reasoningEffort };
+    }
+  }
+  if (!payload.thinking) {
+    if (config.temperature != null) payload.temperature = config.temperature;
+    else if (config.topP != null) payload.top_p = config.topP;
+  }
+  addRollingCacheControl(payload);
   return payload;
 }
 
@@ -635,13 +716,17 @@ async function generateAnthropic({
 
 module.exports = {
   ANTHROPIC_VERSION,
+  addRollingCacheControl,
   anthropicBaseUrl,
   anthropicUrl,
+  defaultMaxTokens,
   generateAnthropic,
+  isClaude46,
   isGeminiModel,
   messagesForAnthropic,
   readAnthropic,
   requestFor,
+  sanitizeToolId,
   sealUnsignedGeminiToolTurns,
   signatureFor,
   signatureFrom,

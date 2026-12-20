@@ -29,7 +29,7 @@ function createApi({ store = createConnectionsStore(), engines = { discoverModel
         if (sourceId) {
           store.selectSource(sourceId);
         } else if (!body.connectionId) {
-          const source = store.saveSource({ baseUrl: body.baseUrl, apiKey: body.apiKey || '', name: body.name });
+          const source = store.saveSource({ baseUrl: body.baseUrl, apiKey: body.apiKey || '', name: body.name, ...(body.wireApi ? { wireApi: body.wireApi } : {}) });
           sourceId = source.id;
         }
         const synced = store.syncDiscoveredMetadata?.({ sourceId, baseUrl: connection.baseUrl, models }) || { updatedCount: 0 };
@@ -43,7 +43,7 @@ function createApi({ store = createConnectionsStore(), engines = { discoverModel
       if (route === '/api/save') {
         let sourceId = body.sourceId;
         if (!sourceId && !body.connectionId && body.baseUrl) {
-          const source = store.saveSource({ baseUrl: body.baseUrl, apiKey: body.apiKey || '', name: body.name });
+          const source = store.saveSource({ baseUrl: body.baseUrl, apiKey: body.apiKey || '', name: body.name, ...(body.wireApi ? { wireApi: body.wireApi } : {}) });
           sourceId = source.id;
         }
         return { saved: store.saveDiscoveredModels({ ...body, ...(sourceId ? { sourceId } : {}) }), ...(sourceId ? { sourceId } : {}), restartRequired: true };

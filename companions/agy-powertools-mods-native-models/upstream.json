@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/cocihateu/agy-lab",
-  "revision": "62cbd919e8b0a5f1b0b5b559d2dc6b6fe0728ce6",
+  "revision": "426b127bfe4694cc6a5fea27e5ad94237a189206",
   "version": "1.3.11",
   "modules": [
     "canonical-json",
@@ -30,6 +30,7 @@
     "unoffered-tools",
     "prompt-stability",
     "prompt-history",
+    "tool-history",
     "model-discovery",
     "tool-probe",
     "orchestrator-roles",

@@ -29,7 +29,7 @@ AGY Lab/
 
 可运行 `python scripts/configure_native_companions.py --profile <Lab资料绝对目录> --powertools <插件绝对目录> --companion <伴生插件绝对目录> [--data-dir <已有模型数据目录>]`。工具只创建桥接配置并备份旧文件，不修改插件启用状态、账号或全局权限。
 
-重启目标 Lab，在托盘/应用菜单打开 **伴生模型连接…**。这里保存的模型进入原生模型选择器和 Orchestrator。原 Lab 的账号窗口保持上游功能，但桥接开启期间它的内置第三方连接不参与模型路由，使用伴生窗口管理模型。
+重启目标 Lab，在托盘/应用菜单打开 **第三方模型…**。这里保存的模型进入原生模型选择器和 Orchestrator。原 Lab 的账号窗口保持上游功能，但桥接开启期间它的内置第三方连接不参与模型路由，使用伴生窗口管理模型。
 
 ## 生命周期与安全边界
 
@@ -39,17 +39,17 @@ AGY Lab/
 - 原生请求转发保持 Google 错误状态；伴生模型请求重新构建，只用本服务凭据。
 - Powertools 的 Sidecar 在宿主管理模式只提供状态页，不执行原版重启器。主进程通过公共 API 加载界面核心并提供自身重启回调。
 - 初次读取原版 Powertools 代理和语言设置作为默认；之后保存到此资料根的 `powertools/`，不写回原版设置。
-- 当前数据与维护目录独立，Powertools 全局账号操作不可用。SSH/WSL 联合场景尚未验收，先用于本机工作区。
+- 当前数据与维护目录独立；支持 `hostCapabilities.accounts` 的宿主会通过适配器桥接 Lab 独立的 Google 账号槽与加密存储，由 Powertools 展示账号管理、侧栏切换与额度总览（不读取或复制原版登录凭据）。SSH/WSL 联合场景尚未验收，先用于本机工作区。
 
 ## 更新工作流
 
 **Powertools**：客户端新增“检测上游更新”（只提醒）。手动同步 fork 后，Powertools Action 测试并发布 `native.N` 兼容版；客户端通过兼容版更新按钮暂存、重启、替换 Powertools 自己的目录，备份旧版。不会下载上游原包覆盖 API。
 
-**伴生插件**：源码位于 `companions/agy-powertools-mods-native-models/`，独立 0.2.0 版本和 ZIP。可单独发布、替换，不编译进 Lab。
+**伴生插件**：源码位于 `companions/agy-powertools-mods-native-models/`，独立 `0.3.0` 版本和 ZIP。可单独发布、替换，不编译进 Lab。
 
 **Lab**：桥接和宿主协议改变时才重建。上游 Antigravity 升级仍可能要求适配，不能承诺永不更新。`sync-upstream.yml` 是手动同步 PR 工作流，没有定时自动同步。
 
-合并两边功能分支后，Lab 仓库变量 `POWERTOOLS_NATIVE_REF`、Powertools 仓库变量 `LAB_NATIVE_REF` 改为 `main`。在此之前默认使用 `feat/native-companion-api` 联测。原 Lab 更新器的发行源也应保持在本 fork，避免上游包覆盖桥接。
+合并两边功能分支后，Lab 仓库变量 `POWERTOOLS_NATIVE_REF`、Powertools 仓库变量 `LAB_NATIVE_REF` 与工作流默认回退分支均使用 `main`。原 Lab 更新器的发行源也应保持在本 fork，避免上游包覆盖桥接。
 
 ## CI 与验证
 

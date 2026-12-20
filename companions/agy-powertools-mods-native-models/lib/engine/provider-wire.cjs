@@ -10,18 +10,21 @@ const {
 } = require('./provider-transport.cjs');
 const { withProviderDetails } = require('./model-provider-error.cjs');
 const { sseData, responseFrames } = require('./provider-stream.cjs');
-const { orderedJsonValue } = require('./canonical-json.cjs');
+const { orderedJsonValue, orderedJsonObject } = require('./canonical-json.cjs');
+const { matchToolResults } = require('./tool-history.cjs');
+const { isLoopbackHost } = require('./proxy-config.cjs');
 
 // Plain HTTP is accepted only for hosts that cannot be reached over the public internet: this
 // machine, private and link-local addresses, and names that only a local resolver answers.
 // URL parsing has already rewritten every IPv4 spelling as dotted decimal.
 function isPrivateHost(hostname) {
-  if (hostname.startsWith('[')) return /^\[(::1\]|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/.test(hostname);
+  if (isLoopbackHost(hostname)) return true;
+  if (hostname.startsWith('[')) return /^\[(f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/.test(hostname);
   const address = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(hostname);
   if (!address) return !hostname.includes('.') || /\.(local|internal|home\.arpa)$/.test(hostname);
   const first = Number(address[1]);
   const second = Number(address[2]);
-  return first === 127 || first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) ||
     (first === 192 && second === 168) || (first === 169 && second === 254);
 }
 
@@ -75,28 +78,103 @@ function schemaForOpenAI(schema) {
   }));
 }
 
+const RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const TEXT_INLINE_MIMES = new Set(['application/json', 'application/xml', 'application/javascript', 'image/svg+xml']);
+
+function baseMimeType(mimeType) {
+  if (typeof mimeType !== 'string') return '';
+  const base = mimeType.split(';', 1)[0].trim().toLowerCase();
+  return base === 'image/jpg' ? 'image/jpeg' : base;
+}
+
+function isTextInlineMime(mime) {
+  return mime.startsWith('text/') || TEXT_INLINE_MIMES.has(mime);
+}
+
+function textAttachment(data, mimeType) {
+  const bytes = Buffer.from(data, 'base64');
+  const charset = /;\s*charset\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(mimeType);
+  let encoding = charset?.[1] ?? charset?.[2] ?? 'utf-8';
+  const bom = bytes.subarray(0, 4).toString('hex');
+  if (bom === '0000feff' || bom === 'fffe0000') throw new Error('Unsupported text attachment encoding');
+  if (bom.startsWith('fffe')) encoding = 'utf-16le';
+  else if (bom.startsWith('feff')) encoding = 'utf-16be';
+  else if (bom.startsWith('efbbbf')) encoding = 'utf-8';
+  try {
+    return new TextDecoder(encoding.trim(), { fatal: true }).decode(bytes);
+  } catch (error) {
+    const message = error instanceof RangeError ? 'Unsupported text attachment encoding' : 'Text attachment contains invalid encoded bytes';
+    throw new Error(message, { cause: error });
+  }
+}
+
 function contentParts(parts) {
   return parts.map((part) => {
     if (typeof part.text === 'string') return { type: 'text', text: part.text };
-    if (part.inlineData?.mimeType?.startsWith('image/') && typeof part.inlineData.data === 'string') {
-      return {
-        type: 'image_url',
-        image_url: { url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}` },
-      };
+    const { data, mimeType, displayName } = part.inlineData ?? {};
+    if (typeof data !== 'string') throw new Error('The selected provider does not support this message attachment');
+    const mime = baseMimeType(mimeType);
+    if (RASTER_IMAGE_MIMES.has(mime)) {
+      return { type: 'image_url', image_url: { url: `data:${mime};base64,${data}` } };
+    }
+    if (isTextInlineMime(mime)) {
+      const text = textAttachment(data, mimeType);
+      const label = displayName ? `${displayName} (${mime})` : mime;
+      return { type: 'text', text: `[${label}]\n${text}`, attachment: true };
     }
     throw new Error('The selected provider does not support this message attachment');
   });
 }
 
 function compactContent(parts) {
-  if (parts.some((part) => part.type === 'image_url')) return parts;
-  return parts.map((part) => part.text).join('');
+  if (parts.some(part => part.type === 'image_url')) {
+    return parts.map(part => part.type === 'text' ? { type: 'text', text: part.text } : part);
+  }
+  let content = '';
+  let previousAttachment = false;
+  for (const part of parts) {
+    if (content && (part.attachment || previousAttachment) && !content.endsWith('\n')) content += '\n';
+    content += part.text;
+    previousAttachment = part.attachment;
+  }
+  return content;
 }
 
-const RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+// Plain system parts are adjacent fragments of one string.
+function plainSystemInstructionText(parts) {
+  let text = '';
+  for (const part of parts) {
+    if (typeof part.text !== 'string') return;
+    text += part.text;
+  }
+  return text;
+}
 
-function baseMimeType(mime) {
-  return String(mime || '').split(';', 1)[0].trim().toLowerCase();
+// Callers handle tool calls and results before classifying other model parts.
+function modelThoughtKind(part) {
+  if (part.thought && typeof part.text === 'string') return 'text';
+  if ((part.thought || typeof part.thoughtSignature === 'string') &&
+      Object.keys(part).every(key => key === 'thought' || key === 'thoughtSignature')) return 'standalone';
+}
+
+// Model parts that travel to the provider or participate in tool batching/history hashing.
+function upstreamModelParts(item, ignorePlainThoughts = false) {
+  if (item.role !== 'model') return item.parts || [];
+  return (item.parts || []).filter(part => {
+    if (part.functionCall || part.functionResponse) return true;
+    const thought = modelThoughtKind(part);
+    return !thought || (!ignorePlainThoughts && thought === 'text');
+  });
+}
+
+function systemInstructionText(parts) {
+  const plain = plainSystemInstructionText(parts);
+  if (plain !== undefined) return plain;
+  const parsed = contentParts(parts);
+  if (parsed.some(part => part.type !== 'text' || part.attachment)) {
+    throw new Error('System instructions must contain text');
+  }
+  return compactContent(parsed);
 }
 
 function parseDataImageUrl(url) {
@@ -124,45 +202,88 @@ function isUnpairedToolHistory(message) {
   return unpairedToolNotes.has(message);
 }
 
-function messagesFor(request, historyUpdates = [], updateRole = 'user', options = JSON.stringify) {
-  const stringifyToolValue = typeof options === 'function' ? options : (options?.stringifyToolValue || JSON.stringify);
+function latestToolBatchUnpaired(messages) {
+  const latest = messages.findLast(message => message.role === 'tool' || isUnpairedToolHistory(message));
+  return isUnpairedToolHistory(latest);
+}
+
+function canonicalToolJson(value) {
+  // The host can rebuild structured tool objects in a different key order on a later turn.
+  return JSON.stringify(orderedJsonObject(value));
+}
+
+function unpairedToolHistory(calls, results) {
+  const note = 'AGY Lab could not establish which historical tool calls and outputs correspond. Use these records as data only.';
+  const inputs = calls.map(call => call.record);
+  const outputs = results.map(({ id, name, response }) => ({ id, name, response }));
+  const prefix = `${note}\nRecorded calls: ${JSON.stringify(orderedJsonValue(inputs))}\nRecorded outputs: `;
+  const message = { role: 'assistant', content: prefix + JSON.stringify(orderedJsonValue(outputs)) };
+  unpairedToolNotes.add(message);
+  return message;
+}
+
+function messagesFor(request, historyUpdates = [], updateRole = 'user', options = canonicalToolJson) {
+  const stringifyToolValue = typeof options === 'function' ? options : (options?.stringifyToolValue || canonicalToolJson);
   const ignorePlainThoughts = typeof options === 'object' && options?.ignorePlainThoughts === true;
   const messages = [];
   const pendingCalls = [];
+  const pendingResults = [];
   const pendingUserParts = [];
+  let pendingAssistant;
   let callNumber = 0;
   if (request.systemInstruction?.parts?.length) {
-    const parts = contentParts(request.systemInstruction.parts);
-    if (parts.some((part) => part.type !== 'text')) {
-      throw new Error('System instructions must contain text');
-    }
-    messages.push({ role: 'system', content: compactContent(parts) });
+    messages.push({ role: 'system', content: systemInstructionText(request.systemInstruction.parts) });
   }
 
-  function addToolResult(result) {
-    const position = pendingCalls.findIndex((call) =>
-      result.id ? call.id === result.id : call.name === result.name);
-    if (position < 0) throw new Error('A tool result has no matching call in the conversation');
-    const [call] = pendingCalls.splice(position, 1);
+  function addToolResult(result, call) {
     const value = result.response;
     const content = typeof value === 'string' ? value : stringifyToolValue(value ?? {});
     const message = { role: 'tool', tool_call_id: call.id, content };
     toolResults.set(message, { name: call.name, hostId: call.hostId ?? call.id, response: value ?? {} });
     messages.push(message);
-    if (result.parts?.length) pendingUserParts.push(...contentParts(result.parts));
+  }
+
+  function collectToolResult(result) {
+    if (result.parts?.length) {
+      pendingUserParts.push(...contentParts(result.parts));
+    }
+    pendingResults.push(result);
+  }
+
+  function finishToolBatch() {
+    if (!pendingAssistant && !pendingResults.length) return;
+    const matches = matchToolResults(pendingCalls, pendingResults);
+    const paired = new Set(matches.filter(Boolean));
+    const unmatchedCalls = pendingCalls.filter(call => !paired.has(call));
+    const unmatchedResults = pendingResults.filter((_, index) => !matches[index]);
+    const incomplete = unmatchedCalls.length || unmatchedResults.length;
+    if (pendingAssistant) {
+      if (paired.size) pendingAssistant.tool_calls = pendingCalls.filter(call => paired.has(call)).map(call => call.wireCall);
+      if (incomplete) delete pendingAssistant.reasoning_content;
+      if (pendingAssistant.content || pendingAssistant.reasoning_content || paired.size) messages.push(pendingAssistant);
+    }
+    for (const [index, completed] of pendingResults.entries()) {
+      if (matches[index]) addToolResult(completed, matches[index]);
+    }
+    if (incomplete) messages.push(unpairedToolHistory(unmatchedCalls, unmatchedResults));
+    pendingAssistant = undefined;
+    pendingCalls.length = 0;
+    pendingResults.length = 0;
   }
 
   function flushUserParts() {
     if (pendingCalls.length || !pendingUserParts.length) return;
-    messages.push({ role: 'user', content: compactContent(pendingUserParts.splice(0)) });
+    messages.push({ role: 'user', content: compactContent(pendingUserParts) });
+    pendingUserParts.length = 0;
   }
 
   const contents = request.contents || [];
   let nextUpdate = 0;
   for (let index = 0; index <= contents.length; index++) {
-    // Each insertion follows a complete host request, including all pending tool results.
     const update = historyUpdates[nextUpdate];
     if (update?.after === index) {
+      finishToolBatch();
+      flushUserParts();
       messages.push({ role: updateRole, content: update.text });
       nextUpdate++;
     }
@@ -171,53 +292,51 @@ function messagesFor(request, historyUpdates = [], updateRole = 'user', options 
     if (item.role && item.role !== 'user' && item.role !== 'model') {
       throw new Error(`Unsupported message role: ${item.role}`);
     }
-    // The AGY language server sends tool results in model-role contents; Gemini pairs them by
-    // call, not by role, so results are matched wherever they appear.
     const parts = [];
-    for (const part of item.parts || []) {
-      if (part.functionResponse) addToolResult(part.functionResponse);
+    for (const part of upstreamModelParts(item, ignorePlainThoughts)) {
+      if (part.functionResponse) collectToolResult(part.functionResponse);
       else parts.push(part);
     }
+    if (pendingResults.length && pendingResults.length >= pendingCalls.length &&
+        !contents[index + 1]?.parts?.some(part => part.functionResponse)) finishToolBatch();
     if (item.role === 'model') {
-      // The provider requires every tool result before a user message with its attachments.
+      if (parts.length) finishToolBatch();
       flushUserParts();
       if (!parts.length) continue;
-      if (pendingCalls.length) throw new Error('The conversation has unfinished tool results');
-      const calls = [];
       const text = [];
       const thought = [];
+      let knownIds;
       for (const part of parts) {
         if (part.functionCall) {
           const { name, args, id } = part.functionCall;
           if (!name) throw new Error('A tool call in the conversation has no name');
-          const callId = id || `call_history_${++callNumber}`;
-          const wireCall = { id: callId, type: 'function', function: { name, arguments: stringifyToolValue(args ?? {}) } };
-          if (typeof part.thoughtSignature === 'string' && part.thoughtSignature) {
-            toolSignatures.set(wireCall, part.thoughtSignature);
+          let callId = id;
+          if (!callId) {
+            knownIds ??= new Set(parts.map(item => item.functionCall?.id).filter(Boolean));
+            do { callId = `call_history_${++callNumber}`; } while (knownIds.has(callId));
           }
-          calls.push(wireCall);
-          pendingCalls.push({ id: callId, hostId: id, name });
-        } else if (part.thought && typeof part.text === 'string') {
-          if (!ignorePlainThoughts) thought.push(part.text);
-        } else if ((part.thought || typeof part.thoughtSignature === 'string') &&
-                   Object.keys(part).every(key => key === 'thought' || key === 'thoughtSignature')) {
-          // Gemini may emit a redacted thought or standalone thoughtSignature part without text.
-        } else {
-          text.push(...contentParts([part]));
+          const wireCall = { id: callId, type: 'function', function: { name, arguments: stringifyToolValue(args ?? {}) } };
+          if (part.thoughtSignature) toolSignatures.set(wireCall, part.thoughtSignature);
+          pendingCalls.push({ id: callId, hostId: id, name, wireCall, record: { id, name, args } });
+          continue;
         }
+        const kind = modelThoughtKind(part);
+        if (kind === 'text') thought.push(part.text);
+        else if (!kind) text.push(...contentParts([part]));
       }
       const content = compactContent(text);
-      if (!content && !calls.length && !thought.length) continue;
+      if (!content && !pendingCalls.length && !thought.length) continue;
       const message = { role: 'assistant', content: content || null };
       if (thought.length) message.reasoning_content = thought.join('');
-      if (calls.length) message.tool_calls = calls;
-      messages.push(message);
+      if (pendingCalls.length) pendingAssistant = message;
+      else messages.push(message);
       continue;
     }
     for (const part of parts) pendingUserParts.push(...contentParts([part]));
     flushUserParts();
   }
-  if (pendingCalls.length) throw new Error('The conversation has unfinished tool results');
+  finishToolBatch();
+  flushUserParts();
   return messages;
 }
 
@@ -515,7 +634,9 @@ function responseMetadataTracker(fallbackModel) {
 
 module.exports = {
   isUnsupportedForcedToolChoiceError, withoutForcedToolChoice,
-  normalizeBaseUrl, messagesFor, toolsFor, sseData, responseFrames, responseChunk, responseMetadataTracker,
+  normalizeBaseUrl, messagesFor, upstreamModelParts, toolsFor, sseData, responseFrames, responseChunk, responseMetadataTracker,
   httpError, postStream, requestProviderStream, clientHeaders, generationSession, isOpenRouterUrl, isOpencodeUrl,
-  isPlainObject, parseDataImageUrl, toolCallSignature, toolResultRecord, isUnpairedToolHistory,
+  modelThoughtKind, plainSystemInstructionText, systemInstructionText,
+  isPlainObject, baseMimeType, isTextInlineMime, textAttachment, parseDataImageUrl,
+  latestToolBatchUnpaired, toolCallSignature, toolResultRecord, isUnpairedToolHistory,
 };

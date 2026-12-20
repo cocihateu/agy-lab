@@ -696,3 +696,153 @@ test('v1.3.11 sync: Gemini REST generation, Anthropic/Gemini discovery, provider
  assert.ok(heliumKey);
  assert.ok(cat.catalogue.models[heliumKey].iconDetails?.uri?.startsWith('data:image/svg+xml;base64,'));
 });
+
+test('DPAPI decrypt cache pre-warms on seal, hits on open, misses on rotation, and never caches errors',()=>{
+ const {createDpapiEncryption}=require('../lib/connections.cjs');
+ const calls=[];let shouldFail=false;
+ const enc=createDpapiEncryption((mode,input)=>{
+  calls.push([mode,input]);
+  if(shouldFail)throw new Error('dpapi unavailable');
+  return Buffer.from(mode==='Protect'
+   ?'enc:'+Buffer.from(input,'base64').toString('utf8')
+   :Buffer.from(input,'base64').toString('utf8').replace(/^enc:/,'')).toString('base64');
+ });
+ const sealed=enc.seal('sk-first');
+ assert.equal(calls.length,1);
+ assert.equal(enc.open(sealed),'sk-first');
+ assert.equal(calls.length,1,'seal must pre-warm open cache');
+
+ const uncached={format:'dpapi-v1',value:Buffer.from('enc:sk-rotated').toString('base64')};
+ shouldFail=true;
+ assert.throws(()=>enc.open(uncached),/dpapi unavailable/);
+ assert.equal(calls.length,2);
+ shouldFail=false;
+ assert.equal(enc.open(uncached),'sk-rotated');
+ assert.equal(calls.length,3);
+ assert.equal(enc.open(uncached),'sk-rotated');
+ assert.equal(calls.length,3,'second open must hit cache');
+});
+
+test('file-lock recovers dead-PID and stale legacy locks while blocking live owners',t=>{
+ const {acquireFileLock}=require('../lib/file-lock.cjs');
+ const dir=temp(t),lock=path.join(dir,'connections.lock');
+ let clock=100_000;
+ fs.writeFileSync(lock,JSON.stringify({format:1,pid:999999,nonce:'dead',createdAt:clock-1000}));
+ const release1=acquireFileLock(lock,'busy',{pid:1234,now:()=>clock,isAlive:p=>p===1234});
+ release1();
+ assert.equal(fs.existsSync(lock),false);
+
+ // Legacy 0-byte lock older than legacyStaleMs is reclaimed
+ fs.writeFileSync(lock,'');
+ const oldTime=new Date(clock-20_000);fs.utimesSync(lock,oldTime,oldTime);
+ const release2=acquireFileLock(lock,'busy',{pid:1234,now:()=>clock,legacyStaleMs:15_000});
+ assert.throws(()=>acquireFileLock(lock,'busy',{pid:5678,now:()=>clock,isAlive:()=>true}),/busy/);
+ release2();
+ assert.equal(fs.existsSync(lock),false);
+});
+
+test('source profiles persist wireApi and reuse it across discover and save',async t=>{
+ const dir=temp(t);
+ const store=createConnectionsStore({dataDir:dir,encryption:{seal:v=>({format:'dpapi-v1',value:v}),open:r=>r.value}});
+ const seenDiscover=[];
+ const api=createApi({store,engines:{
+  discoverModels:async conn=>{seenDiscover.push(conn.wireApi);return [{id:'claude-sonnet-4-6'}];},
+  probeChat:async()=>({ok:true}),probeTools:async()=>({ok:true}),
+ }});
+ const savedSrc=await api('POST','/api/sources/save',{baseUrl:'https://anth.example.com',apiKey:'ak',wireApi:'anthropic',name:'Anth'});
+ assert.equal(savedSrc.source.wireApi,'anthropic');
+ await api('POST','/api/discover',{sourceId:savedSrc.source.id});
+ assert.deepEqual(seenDiscover,['anthropic']);
+ const added=await api('POST','/api/save',{sourceId:savedSrc.source.id,models:[{id:'claude-sonnet-4-6'}]});
+ assert.equal(added.saved[0].wireApi,'anthropic');
+ const savedGem=await api('POST','/api/discover',{baseUrl:'https://gem.example.com',apiKey:'gk',wireApi:'gemini'});
+ assert.equal((await api('GET','/api/sources')).sources.find(s=>s.id===savedGem.sourceId).wireApi,'gemini');
+});
+
+test('v1.3.11 engine alignment: inline attachments, Anthropic adaptive/max_tokens/cache/toolId, unoffered rebasing, connectionScope, and discovery metadata',async t=>{
+ const {messagesFor}=require('../lib/engine/provider-wire.cjs');
+ const {defaultMaxTokens,sanitizeToolId,requestFor:anthRequestFor}=require('../lib/engine/anthropic.cjs');
+ const {filterOfferedParts}=require('../lib/engine/unoffered-tools.cjs');
+ const {signatureFor:openaiSigFor,signatureFrom:openaiSigFrom}=require('../lib/engine/responses-output.cjs');
+ const {signatureFor:anthSigFor,signatureFrom:anthSigFrom}=require('../lib/engine/anthropic.cjs');
+ const {geminiSignatureFor,geminiSignatureFrom}=require('../lib/engine/gemini-output.cjs');
+ const {connectionScope}=require('../lib/engine/native-route.cjs');
+ const {discoverModels}=require('../lib/engine/model-discovery.cjs');
+
+ // 1. provider-wire inline text/JSON/SVG attachments & image/jpg normalization
+ const msgs=messagesFor({contents:[{role:'user',parts:[
+  {inlineData:{mimeType:'application/json',displayName:'cfg.json',data:Buffer.from('{"a":1}').toString('base64')}},
+  {inlineData:{mimeType:'image/svg+xml',displayName:'icon.svg',data:Buffer.from('<svg/>').toString('base64')}},
+  {inlineData:{mimeType:'image/jpg',data:Buffer.from('jpeg').toString('base64')}},
+ ]}]});
+ assert.equal(msgs[0].role,'user');
+ assert.match(msgs[0].content[0].text,/\[cfg\.json \(application\/json\)\]\n\{"a":1\}/);
+ assert.match(msgs[0].content[1].text,/\[icon\.svg \(image\/svg\+xml\)\]\n<svg\/>/);
+ assert.ok(msgs[0].content[2].image_url.url.startsWith('data:image/jpeg;base64,'));
+
+ // 2. Anthropic defaultMaxTokens, Claude 4.6 adaptive thinking, rolling cache_control, sanitizeToolId
+ assert.equal(defaultMaxTokens('claude-3-opus-20240229'),4096);
+ assert.equal(defaultMaxTokens('claude-3-5-sonnet-20241022'),8192);
+ assert.equal(defaultMaxTokens('claude-sonnet-4-6'),16384);
+ const badId='bad id!@#'.repeat(3);
+ assert.match(sanitizeToolId(badId),/^toolu_[a-f0-9]{24}$/);
+ assert.equal(sanitizeToolId('toolu_ok-123'),'toolu_ok-123');
+ const p46=anthRequestFor(
+  {baseUrl:'https://api.anthropic.com',model:'claude-opus-4-6',wireApi:'anthropic'},
+  {systemInstruction:{parts:[{text:'sys'}]},contents:[{role:'user',parts:[{text:'hi'}]}],tools:[{functionDeclarations:[{name:'t1',parameters:{type:'object'}}]}]},
+  'xhigh'
+ );
+ assert.deepEqual(p46.thinking,{type:'adaptive',display:'summarized'});
+ assert.deepEqual(p46.output_config,{effort:'high'});
+ assert.deepEqual(p46.tools[0].cache_control,{type:'ephemeral'});
+ assert.deepEqual(p46.messages[0].content[0].cache_control,{type:'ephemeral'});
+
+ // 3. unoffered-tools filterOfferedParts rebases OpenAI, Anthropic, and Gemini signatures
+ const rebasedOai=filterOfferedParts([
+  {functionCall:{id:'d1',name:'drop',args:{}},thoughtSignature:openaiSigFor({type:'function_call',call_id:'d1',name:'drop'},[{type:'reasoning',id:'r1',encrypted_content:'enc-1'}])},
+  {functionCall:{id:'k1',name:'keep',args:{}},thoughtSignature:openaiSigFor({type:'function_call',call_id:'k1',name:'keep'},[{type:'reasoning',id:'r2',encrypted_content:'enc-2'}])},
+ ],n=>n==='keep');
+ assert.equal(rebasedOai.length,1);
+ assert.deepEqual(openaiSigFrom(rebasedOai[0].thoughtSignature).prefix.map(x=>x.id),['r1','r2']);
+
+ const rebasedAnth=filterOfferedParts([
+  {functionCall:{id:'d2',name:'drop',args:{}},thoughtSignature:anthSigFor([{type:'thinking',thinking:'t',signature:'s1'}],'d2')},
+  {functionCall:{id:'k2',name:'keep',args:{}},thoughtSignature:anthSigFor([{type:'redacted_thinking',data:'r1'}],'k2')},
+ ],n=>n==='keep');
+ assert.equal(rebasedAnth.length,1);
+ assert.equal(anthSigFrom(rebasedAnth[0].thoughtSignature).blocks.length,2);
+ assert.equal(anthSigFrom(rebasedAnth[0].thoughtSignature).callId,'k2');
+
+ const rebasedGem=filterOfferedParts([
+  {functionCall:{id:'d3',name:'drop',args:{}},thoughtSignature:geminiSignatureFor('gem-sig-1')},
+  {functionCall:{id:'k3',name:'keep',args:{}}},
+ ],n=>n==='keep');
+ assert.equal(geminiSignatureFrom(rebasedGem[0].thoughtSignature),'gem-sig-1');
+
+ // 4. connectionScope isolates endpoint, model, key, and wireApi changes
+ const sBase=connectionScope({id:'c1',baseUrl:'https://a.example.com/v1',model:'m1',apiKey:'k1',wireApi:'chat'});
+ assert.notEqual(sBase,connectionScope({id:'c1',baseUrl:'https://b.example.com/v1',model:'m1',apiKey:'k1',wireApi:'chat'}));
+ assert.notEqual(sBase,connectionScope({id:'c1',baseUrl:'https://a.example.com/v1',model:'m2',apiKey:'k1',wireApi:'chat'}));
+ assert.notEqual(sBase,connectionScope({id:'c1',baseUrl:'https://a.example.com/v1',model:'m1',apiKey:'k2',wireApi:'chat'}));
+ assert.notEqual(connectionScope({id:'c1',baseUrl:'https://a.example.com/v1',model:'m1',apiKey:'k1',wireApi:'anthropic'}),
+  connectionScope({id:'c1',baseUrl:'https://a.example.com/v1',model:'m1',apiKey:'k1',wireApi:'gemini'}));
+
+ // 5. model-discovery exposes displayName, providerContextTokens, and supportsImages
+ const base=await server(t,(req,res)=>{
+  res.writeHead(200,{'content-type':'application/json'});
+  if(req.url.startsWith('/v1/models?limit=')){
+   res.end(JSON.stringify({data:[{id:'claude-sonnet-4-6',display_name:'Claude Sonnet 4.6',max_input_tokens:200000,capabilities:{image_input:{supported:true}}}]}));
+   return;
+  }
+  res.end(JSON.stringify({data:[{id:'gpt-5.4',display_name:'GPT-5.4',context_window:200000,max_context_window:1000000,input_modalities:['text','image']}]}));
+ });
+ const oai=await discoverModels({baseUrl:base,wireApi:'chat'},AbortSignal.timeout(5000));
+ assert.equal(oai[0].displayName,'GPT-5.4');
+ assert.equal(oai[0].contextTokens,200000);
+ assert.equal(oai[0].providerContextTokens,1000000);
+ assert.equal(oai[0].supportsImages,true);
+ const anth=await discoverModels({baseUrl:base.replace(/\/v1$/,''),wireApi:'anthropic'},AbortSignal.timeout(5000));
+ assert.equal(anth[0].displayName,'Claude Sonnet 4.6');
+ assert.equal(anth[0].providerContextTokens,200000);
+ assert.equal(anth[0].supportsImages,true);
+});

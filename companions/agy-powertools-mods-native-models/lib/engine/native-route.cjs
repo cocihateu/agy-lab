@@ -4,13 +4,31 @@
 // Serves language-server generation requests for external models. The request is rebuilt
 // from the inner Gemini-format body only: the Cloud Code wrapper (project, labels, user agent)
 // and every incoming header are dropped, and the provider is called with its own credential.
+const { createHash } = require('node:crypto');
 const { once } = require('node:events');
+const { performance } = require('node:perf_hooks');
 const { MODEL_PREFIX, injectCatalogue, resolveVariant } = require('./native-models.cjs');
 const { prefixShape, digest } = require('./prefix-shape.cjs');
 const { usesResponses, usesAnthropic, usesGemini, isOfficialOpenAI } = require('./reasoning.cjs');
 const { screenReply } = require('./unoffered-tools.cjs');
 const { modelFailureMessage } = require('./model-provider-error.cjs');
 const { cacheSample } = require('./provider-usage.cjs');
+const { normalizeBaseUrl } = require('./provider-wire.cjs');
+
+const MAX_HOST_STREAM_RETRIES = 2;
+const HOST_RETRY_WINDOW_MS = 120_000;
+const MAX_TRACKED_RETRY_KEYS = 256;
+
+// Public slots can outlive an account or endpoint change. Scope private state to
+// the resolved provider while keeping subscription state stable across token refreshes.
+function connectionScope(connection) {
+  if (connection.authType === 'siwc') {
+    return connection.siwcAccountId ? `siwc:${connection.id}:${connection.siwcAccountId}` : connection.id;
+  }
+  const identity = [connection.id, normalizeBaseUrl(connection.baseUrl), connection.model, connection.apiKey || ''];
+  if (usesAnthropic(connection) || usesGemini(connection)) identity.push(connection.wireApi);
+  return `api:${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`;
+}
 
 function errorBody(status, message) {
   return JSON.stringify({ error: { code: status, message, status: 'FAILED_PRECONDITION' } });
@@ -113,6 +131,24 @@ function createNativeRoute({
   listConnections, getConnection, generate, slotTable, signatures, stability,
   onCatalogueSkipped, includeOrchestratorExec = false,
 }) {
+  const hostStreamRetries = new Map();
+
+  function allowHostStreamRetry(fingerprint) {
+    const now = performance.now();
+    for (const [key, record] of hostStreamRetries) {
+      if (record.expiresAt <= now) hostStreamRetries.delete(key);
+    }
+    const record = hostStreamRetries.get(fingerprint);
+    if (record) {
+      if (record.count >= MAX_HOST_STREAM_RETRIES) return false;
+      record.count++;
+      return true;
+    }
+    if (hostStreamRetries.size >= MAX_TRACKED_RETRY_KEYS) return false;
+    hostStreamRetries.set(fingerprint, { count: 1, expiresAt: now + HOST_RETRY_WINDOW_MS });
+    return true;
+  }
+
   function matches(model) {
     // The host keeps its catalogue until restart. Removed Lab IDs still belong to this route.
     return typeof model === 'string' && model.startsWith(MODEL_PREFIX);
@@ -124,13 +160,14 @@ function createNativeRoute({
     response.on('close', () => {
       if (!response.writableFinished) controller.abort();
     });
-    let variant, connection;
+    let variant, connection, connectionId;
     try {
       variant = resolveVariant(envelope.model, listConnections());
       if (!variant) throw new Error('该模型选项已不可用，请重新选择模型。');
       connection = await getConnection(variant.connectionId, controller.signal);
+      connectionId = connectionScope(connection);
     } catch (error) {
-      const reason = modelFailureMessage(error);
+      const reason = modelFailureMessage(error, connection?.apiKey);
       writeError(response, 400, variant ? `外部模型 ${variant.label} 无法连接：${reason}` : reason);
       return;
     }
@@ -139,12 +176,14 @@ function createNativeRoute({
     const sessionId = geminiRest ? cacheSessionId : original.sessionId;
     // CLI and desktop expose different tool sets even when they use the same connection.
     // Hidden Orchestrator executor companions also get their own stability/cache scope.
-    const cacheScope = variant.orchestratorExec && includeOrchestratorExec ? `executor:${connection.id}` : connection.id;
-    const stabilityId = geminiRest ? `cli:${connection.id}` : cacheScope;
+    const cacheScope = variant.orchestratorExec && includeOrchestratorExec ? `executor:${connectionId}` : connectionId;
+    const stabilityId = geminiRest ? `cli:${connectionId}` : cacheScope;
+    const retryFingerprint = () => digest(stabilityId, connection.model, variant.effort || '',
+      variant.serviceTier || '', sessionId || '', original.contents || []);
     let signatureContext, prepared;
     try {
       signatureContext = await signatures.track({
-        connectionId: connection.id, sessionId: original.sessionId, cliReferences: geminiRest,
+        connectionId, sessionId: original.sessionId, cliReferences: geminiRest,
       }, original.contents);
       prepared = await cacheFor(connection, original, variant.effort, stability, cacheScope, stabilityId, sessionId);
     } catch (error) {
@@ -198,13 +237,15 @@ function createNativeRoute({
       }
       result.failed = true;
       const message = `外部模型 ${provider} 调用失败：${modelFailureMessage(error, connection.apiKey)}`;
+      const retryableStream = error?.transientStreamFailure === true &&
+        allowHostStreamRetry(retryFingerprint());
       // A non-retryable status keeps the language server from repeating a billed request.
-      if (!response.headersSent) writeError(response, 400, message);
+      if (!response.headersSent) writeError(response, retryableStream ? 503 : 400, message);
       else {
         // Gemini REST reads an SSE data error; resetting the socket makes the CLI resend the POST.
         // Cloud Code reads its JSON error block outside the SSE data field.
         const prefix = geminiRest ? 'data: ' : '';
-        response.end(prefix + errorBody(400, message) + '\r\n\r\n');
+        response.end(prefix + errorBody(retryableStream ? 503 : 400, message) + '\r\n\r\n');
       }
     }
     return result;
@@ -219,4 +260,4 @@ function createNativeRoute({
   return { matches, handle, rewriteCatalogue };
 }
 
-module.exports = { createNativeRoute };
+module.exports = { createNativeRoute, connectionScope, MAX_HOST_STREAM_RETRIES };

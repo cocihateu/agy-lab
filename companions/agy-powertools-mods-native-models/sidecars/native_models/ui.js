@@ -199,6 +199,7 @@ window.addEventListener('DOMContentLoaded', () => {
     $('base-url').readOnly = Boolean(source);
     const host = hostOf(source?.baseUrl);
     $('source-name').value = source && source.name && source.name !== host ? source.name : '';
+    $('wire-api').value = source?.wireApi || 'chat';
     $('api-key').value = '';
     $('api-key').placeholder = source?.hasKey ? '留空沿用已保存 Key；输入新 Key 可替换' : '本机模型可留空';
     $('saved-key').textContent = source
@@ -230,7 +231,8 @@ window.addEventListener('DOMContentLoaded', () => {
       ...(sourceId ? { sourceId } : {}),
       baseUrl: $('base-url').value,
       apiKey: $('api-key').value,
-      name: customName
+      name: customName,
+      wireApi: $('wire-api').value || 'chat'
     });
     editingExisting = false;
     await refreshSources(result.source.id);
@@ -242,7 +244,7 @@ window.addEventListener('DOMContentLoaded', () => {
     if (sourceId && ($('api-key').value || $('source-name').value.trim())) {
       await saveSource();
     }
-    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : undefined;
+    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : (sources.find(s => s.id === sourceId)?.wireApi || undefined);
     const result = await api('POST', '/api/discover', sourceId
       ? { sourceId, ...(wireApi ? { wireApi } : {}) }
       : { baseUrl: $('base-url').value, apiKey: $('api-key').value, wireApi, name: $('source-name').value.trim() || undefined });
@@ -365,7 +367,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const modelId = $('manual-model-id').value.trim();
     if (!modelId) throw Error('请填写模型 ID。');
     if (!sourceId && !$('base-url').reportValidity()) throw Error('请填写有效的接口根地址。');
-    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : undefined;
+    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : (sources.find(s => s.id === sourceId)?.wireApi || undefined);
     const payload = sourceId
       ? { sourceId, ...(wireApi ? { wireApi } : {}), models: [{ id: modelId }] }
       : { baseUrl: $('base-url').value, apiKey: $('api-key').value, name: $('source-name').value.trim() || undefined, wireApi, models: [{ id: modelId }] };
@@ -379,7 +381,7 @@ window.addEventListener('DOMContentLoaded', () => {
   }));
 
   $('save').addEventListener('click', () => run(async () => {
-    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : undefined;
+    const wireApi = (!sourceId || editingExisting) ? ($('wire-api').value || 'chat') : (sources.find(s => s.id === sourceId)?.wireApi || undefined);
     await api('POST', '/api/save', { sourceId, ...(wireApi ? { wireApi } : {}), models: discovered.filter(m => selected.has(m.id)) });
     $('api-key').value = '';
     resetDiscovery();

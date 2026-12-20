@@ -376,4 +376,4 @@ async function readResponses(response, onChunk, options) {
   }
 }
 
-module.exports = { readResponses, signatureFrom };
+module.exports = { readResponses, signatureFor, signatureFrom };

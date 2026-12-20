@@ -38,14 +38,23 @@ function providerContextTokensOf(value) {
 // Services name the context size differently: ChatGPT and OpenAI use `context_window`,
 // OpenRouter `context_length`, LM Studio `max_context_length`, Gemini `input_token_limit`.
 function reportedContext(model) {
-  const raw =
-    model.context_window ??
-    model.context_length ??
-    model.max_context_length ??
-    model.input_token_limit ??
-    model.max_input_tokens;
-  const contextTokens = contextTokensOf(raw);
-  return contextTokens ? { contextTokens } : {};
+  const { context_window, context_length, max_context_window, max_context_length, input_token_limit, max_input_tokens } = model;
+  const contextTokens = [context_window, context_length, max_context_length, input_token_limit, max_input_tokens]
+    .map(contextTokensOf)
+    .find(Boolean);
+  const providerContextTokens = [max_context_window, max_context_length, input_token_limit, max_input_tokens]
+    .map(providerContextTokensOf)
+    .find(Boolean) ?? contextTokens;
+  return {
+    ...(contextTokens !== undefined && { contextTokens }),
+    ...(providerContextTokens !== undefined && { providerContextTokens }),
+  };
+}
+
+function reportedImageSupport(model) {
+  if (typeof model.supports_vision === 'boolean') return { supportsImages: model.supports_vision };
+  const modalities = model.input_modalities ?? model.architecture?.input_modalities;
+  return Array.isArray(modalities) ? { supportsImages: modalities.includes('image') } : {};
 }
 
 async function discoverAnthropicModels({ baseUrl, apiKey }, signal) {
@@ -67,13 +76,21 @@ async function discoverAnthropicModels({ baseUrl, apiKey }, signal) {
     if (!Array.isArray(result?.data)) throw new Error('服务返回的模型列表格式不受支持。');
     for (const model of result.data) {
       if (typeof model?.id !== 'string' || !model.id.trim() || model.id.length > 200 || models.has(model.id)) continue;
+      const rawName = typeof model.display_name === 'string' ? model.display_name.trim() : '';
+      const displayName = rawName.length <= 200 ? rawName : '';
       const reasoningEfforts = reportedReasoningEfforts(model);
       const context = reportedContext(model);
       const contextTokens = context.contextTokens ?? contextTokensOf(model.max_input_tokens);
+      const providerContextTokens = context.providerContextTokens ?? providerContextTokensOf(model.max_input_tokens);
+      const imageInput = model.capabilities?.image_input?.supported;
+      const imageSupport = typeof imageInput === 'boolean' ? { supportsImages: imageInput } : reportedImageSupport(model);
       models.set(model.id, {
         id: model.id,
+        ...(displayName ? { displayName } : {}),
         ...(reasoningEfforts.length ? { reasoningEfforts } : {}),
         ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(providerContextTokens !== undefined ? { providerContextTokens } : {}),
+        ...imageSupport,
       });
     }
     if (!result.has_more || typeof result.last_id !== 'string' || !result.last_id || result.last_id === afterId) break;
@@ -109,12 +126,17 @@ async function discoverGeminiModels({ baseUrl, apiKey }, signal) {
           !model.supportedGenerationMethods.some(method => method === 'generateContent' || method === 'streamGenerateContent')) {
         continue;
       }
+      const rawName = typeof model.displayName === 'string' ? model.displayName.trim() : '';
+      const displayName = rawName.length <= 200 ? rawName : '';
       const reasoningEfforts = reportedReasoningEfforts(model);
       const contextTokens = contextTokensOf(model.inputTokenLimit) ?? providerContextTokensOf(model.inputTokenLimit);
       models.set(id, {
         id,
+        ...(displayName ? { displayName } : {}),
         ...(reasoningEfforts.length ? { reasoningEfforts } : {}),
         ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(contextTokens !== undefined ? { providerContextTokens: contextTokens } : {}),
+        ...reportedImageSupport(model),
       });
     }
     if (typeof result.nextPageToken !== 'string' || !result.nextPageToken || result.nextPageToken === pageToken) break;
@@ -136,8 +158,16 @@ async function discoverModels({ baseUrl, apiKey, authType, wireApi }, signal) {
   const models = new Map();
   for (const model of result.data) {
     if (typeof model?.id !== 'string' || !model.id.trim() || models.has(model.id)) continue;
+    const rawName = typeof model.display_name === 'string' ? model.display_name.trim() : '';
+    const displayName = rawName.length <= 200 ? rawName : '';
     const reasoningEfforts = reportedReasoningEfforts(model);
-    models.set(model.id, { id: model.id, ...(reasoningEfforts.length ? { reasoningEfforts } : {}), ...reportedContext(model) });
+    models.set(model.id, {
+      id: model.id,
+      ...(displayName ? { displayName } : {}),
+      ...(reasoningEfforts.length ? { reasoningEfforts } : {}),
+      ...reportedContext(model),
+      ...reportedImageSupport(model),
+    });
   }
   return [...models.values()].sort((left, right) => left.id.localeCompare(right.id, undefined, { numeric: true }));
 }

@@ -3,7 +3,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { normalizeBaseUrl } = require('./engine/provider-wire.cjs');
+const { acquireFileLock } = require('./file-lock.cjs');
 
+const WIRE_APIS = ['chat', 'responses', 'anthropic', 'gemini'];
 const LEGACY_PLACEHOLDER_RE = /^(?:已保存服务|模型服务)\s+\d+$/;
 
 function defaultServiceName(baseUrl) {
@@ -40,15 +42,13 @@ function createProfilesStore({ dataDir, encryption, env, legacyRecords = () => [
       seen.add(item.id);
       cleanName(item.name);
       normalizeBaseUrl(item.baseUrl);
+      if (item.wireApi !== undefined && !WIRE_APIS.includes(item.wireApi)) throw Error('接口格式无效。');
     }
     return value;
   }
   function mutate(action) {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    const lock = file + '.lock';
-    let fd;
-    try { fd = fs.openSync(lock, 'wx', 0o600); }
-    catch (e) { if (e.code === 'EEXIST') throw Error('另一个窗口正在保存连接，请稍后重试。'); throw e; }
+    const releaseLock = acquireFileLock(file + '.lock', '另一个窗口正在保存连接，请稍后重试。');
     const temporary = `${file}.${randomUUID()}.tmp`;
     try {
       const state = read();
@@ -59,9 +59,8 @@ function createProfilesStore({ dataDir, encryption, env, legacyRecords = () => [
       fs.renameSync(temporary, file);
       return result;
     } finally {
-      fs.closeSync(fd);
       fs.rmSync(temporary, { force: true });
-      fs.unlinkSync(lock);
+      releaseLock();
     }
   }
   function ensureLegacy() {
@@ -81,6 +80,7 @@ function createProfilesStore({ dataDir, encryption, env, legacyRecords = () => [
           name: defaultServiceName(row.baseUrl),
           baseUrl: row.baseUrl,
           importFingerprint: signature,
+          ...(row.wireApi && WIRE_APIS.includes(row.wireApi) ? { wireApi: row.wireApi } : {}),
           ...(row.key ? { key: row.key } : {}),
           ...(row.apiKeyEnv ? { apiKeyEnv: row.apiKeyEnv } : {})
         };
@@ -92,7 +92,10 @@ function createProfilesStore({ dataDir, encryption, env, legacyRecords = () => [
   }
   function publicRow(row) {
     const displayName = LEGACY_PLACEHOLDER_RE.test(row.name) ? defaultServiceName(row.baseUrl) : row.name;
-    return { id: row.id, name: displayName, baseUrl: row.baseUrl, hasKey: Boolean(row.key || row.apiKeyEnv) };
+    return {
+      id: row.id, name: displayName, baseUrl: row.baseUrl, hasKey: Boolean(row.key || row.apiKeyEnv),
+      ...(row.wireApi ? { wireApi: row.wireApi } : {}),
+    };
   }
   function list() {
     const state = ensureLegacy();
@@ -110,7 +113,7 @@ function createProfilesStore({ dataDir, encryption, env, legacyRecords = () => [
       apiKey = env[row.apiKeyEnv];
       if (!apiKey) throw Error('所配置的 API Key 环境变量未设置。');
     } else if (row.key) apiKey = encryption.open(row.key);
-    return { baseUrl: row.baseUrl, apiKey };
+    return { baseUrl: row.baseUrl, apiKey, ...(row.wireApi ? { wireApi: row.wireApi } : {}) };
   }
   function save(input) {
     ensureLegacy();
@@ -127,6 +130,10 @@ function createProfilesStore({ dataDir, encryption, env, legacyRecords = () => [
         row.name = explicitName;
       } else if (input.name === '') {
         row.name = defaultServiceName(baseUrl);
+      }
+      if (input.wireApi !== undefined && input.wireApi !== '') {
+        if (!WIRE_APIS.includes(input.wireApi)) throw Error('接口格式无效。');
+        row.wireApi = input.wireApi;
       }
       if (input.apiKeyEnv) {
         if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(input.apiKeyEnv)) throw Error('API Key 环境变量名无效。');

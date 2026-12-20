@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: cocihateu/agy-powertools
-          ref: ${{ vars.POWERTOOLS_NATIVE_REF || 'feat/native-companion-api' }}
+          ref: ${{ vars.POWERTOOLS_NATIVE_REF || 'main' }}
           path: agy-powertools
           persist-credentials: false
       - uses: actions/setup-node@v4

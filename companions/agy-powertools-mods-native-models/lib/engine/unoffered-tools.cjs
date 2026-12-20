@@ -6,58 +6,77 @@
 // language server: Lab answers it with an error and asks the model to continue, within the
 // same generation request.
 
+const { signatureFor, signatureFrom } = require('./responses-output.cjs');
 const { signatureFor: anthropicSignatureFor, signatureFrom: anthropicSignatureFrom } = require('./anthropic.cjs');
 const { geminiSignatureFor, geminiSignatureFrom } = require('./gemini-output.cjs');
-
-const RESPONSES_SIGNATURE_PREFIX = 'agy-openai-reasoning-v1:';
-
-function isResponsesSignature(signature) {
-  if (!signature || typeof signature !== 'string') return false;
-  try {
-    return Buffer.from(signature, 'base64').toString('utf8').startsWith(RESPONSES_SIGNATURE_PREFIX);
-  } catch {
-    return false;
-  }
-}
-
-function carryForwardSignature(parts, kept, unoffered) {
-  const droppedIdx = parts.findIndex((part) =>
-    unoffered.includes(part) && part.thoughtSignature && !isResponsesSignature(part.thoughtSignature));
-  if (droppedIdx < 0) return kept;
-  const firstKeptCallPos = kept.findIndex((part) => part.functionCall);
-  if (firstKeptCallPos < 0) return kept;
-  const firstKeptIdx = parts.indexOf(kept[firstKeptCallPos]);
-  if (firstKeptIdx < droppedIdx) return kept;
-
-  const droppedSig = parts[droppedIdx].thoughtSignature;
-  const keptPart = kept[firstKeptCallPos];
-  const droppedAnth = anthropicSignatureFrom(droppedSig);
-  const keptAnth = anthropicSignatureFrom(keptPart.thoughtSignature);
-  const droppedGem = geminiSignatureFrom(droppedSig);
-  const keptGem = geminiSignatureFrom(keptPart.thoughtSignature);
-  let nextSig;
-  if (droppedAnth && keptAnth) {
-    if (droppedAnth.blocks.length > 0 && keptAnth.blocks.length === 0) {
-      nextSig = anthropicSignatureFor(droppedAnth.blocks, keptAnth.callId);
-    }
-  } else if (droppedGem) {
-    nextSig = geminiSignatureFor(keptGem || droppedGem);
-  } else if (!keptPart.thoughtSignature) {
-    nextSig = droppedSig;
-  }
-  if (!nextSig) return kept;
-  const nextKept = [...kept];
-  nextKept[firstKeptCallPos] = { ...keptPart, thoughtSignature: nextSig };
-  return nextKept;
-}
 
 function unavailableResult(part) {
   const { id, name } = part.functionCall;
   return { functionResponse: { id, name, response: { error: `Tool ${name} is not available at this step.` } } };
 }
 
+function rebaseSignature(partsValues) {
+  const openai = [];
+  const anthropic = [];
+  let gemini;
+  for (const signature of partsValues) {
+    const openaiMeta = signatureFrom(signature);
+    if (openaiMeta?.prefix?.length) openai.push(...openaiMeta.prefix);
+    const anthropicMeta = anthropicSignatureFrom(signature);
+    if (anthropicMeta?.blocks?.length) anthropic.push(...anthropicMeta.blocks);
+    const geminiSig = geminiSignatureFrom(signature);
+    if (geminiSig) gemini = geminiSig;
+  }
+  return { openai, anthropic, gemini };
+}
+
+// Preserves reasoning/message prefixes from dropped leading calls on the next kept call.
+function filterOfferedParts(parts, permits) {
+  const kept = [];
+  const pending = { openai: [], anthropic: [], gemini: undefined };
+  for (const part of parts) {
+    if (part.functionCall && !permits(part.functionCall.name)) {
+      const extra = rebaseSignature([part.thoughtSignature]);
+      pending.openai.push(...extra.openai);
+      pending.anthropic.push(...extra.anthropic);
+      if (extra.gemini) pending.gemini = extra.gemini;
+      continue;
+    }
+    if (part.functionCall && (pending.openai.length || pending.anthropic.length || pending.gemini)) {
+      const metadata = signatureFrom(part.thoughtSignature);
+      if (pending.openai.length && metadata) {
+        const prefix = [...pending.openai, ...(metadata.prefix || [])];
+        kept.push({ ...part, thoughtSignature: signatureFor(metadata.call, prefix) });
+        pending.openai = [];
+        continue;
+      }
+      if (pending.anthropic.length) {
+        const anthropicMeta = anthropicSignatureFrom(part.thoughtSignature);
+        kept.push({
+          ...part,
+          thoughtSignature: anthropicSignatureFor(
+            [...pending.anthropic, ...(anthropicMeta?.blocks || [])],
+            anthropicMeta?.callId ?? part.functionCall.id,
+          ),
+        });
+        pending.anthropic = [];
+        continue;
+      }
+      if (pending.gemini) {
+        const sig = geminiSignatureFrom(part.thoughtSignature);
+        kept.push({ ...part, thoughtSignature: geminiSignatureFor(sig || pending.gemini) });
+        pending.gemini = undefined;
+        continue;
+      }
+    }
+    kept.push(part);
+  }
+  return kept;
+}
+
 // Screens one reply stream. `screen` returns the chunk to forward, or undefined to hold it.
 function screenReply(offered) {
+  const permits = name => !offered || offered.has(name);
   const said = [];
   const rejected = [];
   return {
@@ -66,10 +85,10 @@ function screenReply(offered) {
       const candidate = chunk.candidates?.[0];
       if (!offered || !candidate) return chunk;
       const parts = candidate.content?.parts || [];
-      const unoffered = parts.filter(part => part.functionCall && !offered.has(part.functionCall.name));
+      const unoffered = parts.filter(part => part.functionCall && !permits(part.functionCall.name));
       const kept = parts.filter(part => !unoffered.includes(part));
       if (!unoffered.length || kept.some(part => part.functionCall)) {
-        const nextKept = unoffered.length ? carryForwardSignature(parts, kept, unoffered) : kept;
+        const nextKept = unoffered.length ? filterOfferedParts(parts, permits) : kept;
         said.push(...structuredClone(nextKept.filter(part => !part.functionCall)));
         if (!unoffered.length) return chunk;
         return { ...chunk, candidates: [{ ...candidate, content: { ...candidate.content, parts: nextKept } }] };
@@ -93,4 +112,4 @@ function screenReply(offered) {
   };
 }
 
-module.exports = { screenReply };
+module.exports = { screenReply, filterOfferedParts };
