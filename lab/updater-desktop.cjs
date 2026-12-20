@@ -6,6 +6,7 @@ const path = require('node:path');
 const {
   evaluateDesktopUpdate,
   fetchLatestRelease,
+  fetchUpstreamNotice,
   releaseHasLinuxServer,
 } = require('./update-core.cjs');
 const {
@@ -360,7 +361,14 @@ function createDesktopUpdater(deps) {
     } catch (error) {
       console.error('[agy-lab:updater] 检查更新失败:', error.message);
       emitState(prev?.type === UpdateState.Downloaded ? prev : { type: UpdateState.Idle });
-      if (isManual && !headlessMode) await dialogs.showCheckError(error.message);
+      if (isManual && !headlessMode) {
+        let message = error.message;
+        if (/尚未发布 AGY Lab 版本（HTTP 404）/.test(message)) {
+          const upstream = await fetchUpstreamNotice({ currentVersion: getAppVersion(), fetchImpl });
+          if (upstream?.hint) message = `${message}\n${upstream.hint}`;
+        }
+        await dialogs.showCheckError(message);
+      }
       return null;
     }
   }

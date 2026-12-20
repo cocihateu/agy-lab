@@ -87,7 +87,11 @@ async function openBridge({ profileDir, loadModule = url => import(url) }) {
   } catch (e) { await registry.close(); throw e; }
 }
 function getBridge() {
-  if (!shared) shared = openBridge({ profileDir: require('electron').app.getPath('userData') });
+  if (!shared) {
+    const pending = openBridge({ profileDir: require('electron').app.getPath('userData') });
+    pending.catch(() => { if (shared === pending) shared = undefined; });
+    shared = pending;
+  }
   return shared;
 }
 module.exports = { getBridge, openBridge, assertEnabled, applyInstalledUpdate };

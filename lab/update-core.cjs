@@ -16,6 +16,7 @@ const REPO_SLUG = `${REPO_OWNER}/${REPO_NAME}`;
 const MANIFEST_URL = `https://github.com/${REPO_SLUG}/releases/latest/download/update-manifest.json`;
 const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const RELEASES_LIST_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases?per_page=10`;
+const UPSTREAM_RELEASES_API_URL = 'https://api.github.com/repos/Fanch-hui/agy-lab/releases/latest';
 const RELEASE_PAGE_PREFIX = `https://github.com/${REPO_SLUG}/releases/`;
 const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'github.com',
@@ -427,6 +428,47 @@ async function fetchLatestRelease({
   return normalizeGithubRelease(await apiResponse.json());
 }
 
+async function fetchUpstreamNotice({
+  currentVersion,
+  fetchImpl = fetch,
+  upstreamApiUrl = UPSTREAM_RELEASES_API_URL,
+  signal,
+  allowLoopback = false,
+} = {}) {
+  try {
+    const { response } = await fetchWithAllowlist(upstreamApiUrl, {
+      fetchImpl,
+      headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
+      signal: combineSignal(signal, 8000),
+      timeoutMs: null,
+      allowedHosts: new Set(['api.github.com']),
+      allowLoopback,
+    });
+    if (!response.ok) {
+      await cancelBody(response);
+      return null;
+    }
+    const raw = await response.json();
+    const tagName = typeof raw?.tag_name === 'string' ? raw.tag_name.trim() : '';
+    const latestVersion = tagName.replace(/^v/i, '');
+    if (!parseVersion(latestVersion)) return null;
+    if (currentVersion && compareVersions(latestVersion, currentVersion) > 0) {
+      return {
+        status: 'available',
+        latestVersion,
+        hint: `上游 Fanch-hui/agy-lab 最新版本为 ${latestVersion}（当前 ${currentVersion}），可同步后发布。`,
+      };
+    }
+    return {
+      status: 'up-to-date',
+      latestVersion,
+      hint: `上游 Fanch-hui/agy-lab 最新版本为 ${latestVersion}，当前已是最新基线。`,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function downloadVerifiedFile(url, destination, {
   expectedSha256,
   fetchImpl = fetch,
@@ -767,6 +809,7 @@ module.exports = {
   evaluateDesktopUpdate,
   extractZipSafely,
   fetchLatestRelease,
+  fetchUpstreamNotice,
   fetchWithAllowlist,
   formatBytes,
   highestVersion,

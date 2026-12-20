@@ -39,14 +39,24 @@ function writeError(response, status, message) {
   response.end(errorBody(status, message));
 }
 
-// The provider caches by prompt prefix and routes requests by this key. AGY's system prompt
-// and tools are largely the same across conversations and subagents, so one key per
-// connection and model lets a new conversation reuse the prefix an earlier one cached.
-function cacheKeyFor(connection, scopeId = connection.id) {
-  const identity = usesAnthropic(connection) || usesGemini(connection)
-    ? [scopeId, connection.model, connection.wireApi]
-    : [scopeId, connection.model];
-  return `agy-lab-${digest(...identity)}`;
+function declaredToolNames(request) {
+  const names = new Set();
+  for (const group of request?.tools || []) {
+    for (const declaration of group?.functionDeclarations || []) {
+      if (typeof declaration?.name === 'string' && declaration.name) names.add(declaration.name);
+    }
+  }
+  return names;
+}
+
+function callableToolNames(request) {
+  const calling = request.toolConfig?.functionCallingConfig;
+  if (calling?.mode === 'NONE') return new Set();
+  if (request.tools == null && !calling?.allowedFunctionNames?.length) return undefined;
+  const names = declaredToolNames(request);
+  if (!calling?.allowedFunctionNames?.length) return names;
+  const requested = new Set(calling.allowedFunctionNames);
+  return new Set([...names].filter(name => requested.has(name)));
 }
 
 function addReportedUsage(result, usage) {
@@ -63,19 +73,34 @@ function addReportedUsage(result, usage) {
   }
 }
 
-async function generateWithOfferedTools(generate, options, offered, forward, result) {
+async function generateWithOfferedTools(generate, options, createReply, forward, result) {
   // Each correction replays the conversation and can consume subscription quota.
   const maxGenerations = 3;
   let request = options.request;
   for (;;) {
     options.signal.throwIfAborted();
-    const reply = screenReply(offered);
+    let reply = createReply();
     let usage, cacheWriteTokens;
+    const flushAttemptUsage = () => {
+      addReportedUsage(result, usage);
+      if (Number.isFinite(cacheWriteTokens)) {
+        result.cacheWriteTokens = (result.cacheWriteTokens ?? 0) + cacheWriteTokens;
+      }
+      usage = undefined;
+      cacheWriteTokens = undefined;
+    };
+    const baseCanRetry = options.canRetryStream;
     result.generations++;
     try {
       const outcome = await generate({
         ...options, request,
-        onPost: () => { result.postAttempts++; },
+        canRetryStream: () => !reply.blocked && (baseCanRetry ? baseCanRetry() : true),
+        onPost: () => {
+          flushAttemptUsage();
+          result.postAttempts++;
+          // A failed attempt may have held an unoffered tool call without forwarding it.
+          if (reply.rejected.length || reply.dropped) reply = createReply();
+        },
         onUsage: (report, written) => {
           usage = report;
           cacheWriteTokens = written;
@@ -87,43 +112,46 @@ async function generateWithOfferedTools(generate, options, offered, forward, res
       });
       if (outcome?.serviceTier) result.serviceTier = outcome.serviceTier;
     } finally {
-      // Stream usage is cumulative within a generation; count its last report once.
-      addReportedUsage(result, usage);
-      if (Number.isFinite(cacheWriteTokens)) {
-        result.cacheWriteTokens = (result.cacheWriteTokens ?? 0) + cacheWriteTokens;
-      }
+      // Stream usage is cumulative within a POST; count its last report once.
+      flushAttemptUsage();
+      const unoffered = reply.rejected.length + reply.dropped;
+      if (unoffered) result.unofferedCalls = (result.unofferedCalls || 0) + unoffered;
     }
+    if (reply.blocked) throw new Error('模型只返回了本轮未提供的工具，已停止执行。');
     if (!reply.rejected.length) return;
-    result.unofferedCalls = (result.unofferedCalls || 0) + reply.rejected.length;
     if (result.generations >= maxGenerations) throw new Error('模型多次调用本轮未提供的工具，已停止自动续写。');
     request = reply.continued(request);
   }
 }
 
-// Sends a stable tool list and system prompt, stating changes after the history. The official
-// OpenAI Responses API limits the callable tools with `allowed_tools`; other providers are
+// Sends a stable per-session tool list and system prompt, stating changes after the history.
+// Official OpenAI Responses limits callable tools with `allowed_tools`; other providers are
 // told which tools are unavailable, and `offered` lets the route screen calls to them.
-// The subscription uses the local tool check during plan-mode workflows.
-async function cacheFor(connection, request, effort, stability, cacheScope, stabilityId, sessionId) {
-  const key = cacheKeyFor(connection, cacheScope);
+async function cacheFor(connection, request, effort, stability, scope, requestType) {
+  const { connectionId, stabilityId, sessionId } = scope;
   // Some providers route a conversation's calls to one cache only by a session header
-  // (`provider-wire.clientHeaders`); the prompt cache key alone lands them on random servers.
-  const session = sessionId ? `agy-lab-${digest(cacheScope, connection.model, sessionId)}` : undefined;
+  // (`provider-wire.clientHeaders`); scoping `prompt_cache_key` to the session as well avoids
+  // single-key spillover on OpenAI and single-account pinning on relay pools.
+  const session = sessionId ? `agy-lab-${digest(connectionId, connection.model, sessionId)}` : undefined;
+  const key = session ?? `agy-lab-${digest(connectionId, connection.model)}`;
   const plain = { request, cache: { key, session } };
   if (!stability) return plain;
-  const serverLimitsTools = isOfficialOpenAI(connection) && usesResponses(connection, request, effort);
-  const ignorePlainThoughts = usesResponses(connection, request, effort) || usesAnthropic(connection) || usesGemini(connection);
-  // A request without tools would be handed the whole list with nothing to restrict it.
-  if (!serverLimitsTools && !request.tools?.length) return plain;
+  const responses = usesResponses(connection, request, effort);
+  const ignorePlainThoughts = responses || usesAnthropic(connection) || usesGemini(connection);
+  const serverLimitsTools = isOfficialOpenAI(connection) && responses;
+  // A request without tools would be handed the whole list with nothing to restrict it,
+  // unless a warm checkpoint reuses the active session's tool table with mode NONE.
+  if (!serverLimitsTools && !request.tools?.length && requestType !== 'checkpoint') return plain;
   const stable = await stability.apply(stabilityId, request, {
-    sessionId, describeUnavailable: !serverLimitsTools, planOnly: false, ignorePlainThoughts,
+    sessionId, requestType, describeUnavailable: !serverLimitsTools, ignorePlainThoughts,
   });
   if (!stable.allowedTools) return plain;
   return {
     request: stable.request,
     cache: { key, session, allowedTools: serverLimitsTools ? stable.allowedTools : undefined,
-      systemUpdate: stable.systemUpdate, historyUpdates: stable.historyUpdates },
+      historyUpdates: stable.historyUpdates },
     offered: stable.offered,
+    diagnostics: stable.diagnostics,
   };
 }
 
@@ -183,15 +211,18 @@ function createNativeRoute({
     let signatureContext, prepared;
     try {
       signatureContext = await signatures.track({
-        connectionId, sessionId: original.sessionId, cliReferences: geminiRest,
+        connectionId, sessionId: geminiRest ? original.sessionId : sessionId, cliReferences: geminiRest,
       }, original.contents);
-      prepared = await cacheFor(connection, original, variant.effort, stability, cacheScope, stabilityId, sessionId);
+      prepared = await cacheFor(connection, original, variant.effort, stability,
+        { connectionId: cacheScope, stabilityId, sessionId }, envelope.requestType);
     } catch (error) {
       const reason = error instanceof SyntaxError ? '状态文件不是有效的 JSON' : modelFailureMessage(error, connection.apiKey);
       writeError(response, 500, `无法读取本机模型状态：${reason}`);
       return;
     }
-    const { request, cache, offered } = prepared;
+    const { request, cache, offered, diagnostics } = prepared;
+    const lastUpdate = cache.historyUpdates?.at(-1);
+    const systemUpdate = lastUpdate?.after === (request.contents?.length ?? 0);
     const result = {
       // A hashed session marker shows whether Orchestrator sub-calls share one conversation key.
       session: sessionId ? digest(sessionId).slice(0, 8) : null,
@@ -201,11 +232,17 @@ function createNativeRoute({
       // User messages that carry text, which maps each call to the user turn it serves.
       userTurns: (request.contents || []).filter(content => content.role === 'user' &&
         (content.parts || []).some(part => typeof part.text === 'string')).length,
+      contentsCount: diagnostics?.contentsCount ?? (original.contents?.length ?? 0),
+      ...(diagnostics?.matchedPrefixCount !== undefined ? { matchedPrefixCount: diagnostics.matchedPrefixCount } : {}),
+      ...(diagnostics?.stabilityResetReason ? { stabilityResetReason: diagnostics.stabilityResetReason } : {}),
       shape: prefixShape(request),
-      systemUpdate: Boolean(cache.systemUpdate || cache.historyUpdates?.at(-1)?.after === (request.contents?.length ?? 0)),
+      systemUpdate,
       generations: 0, postAttempts: 0, usageReports: 0,
       cacheUsage: { promptTokens: 0, cachedTokens: 0 },
     };
+    const allowed = offered ?? callableToolNames(original);
+    const phaseTools = {};
+    const createReply = () => screenReply(allowed, { mayCorrect: Boolean(offered), phaseTools });
     async function forward(chunk) {
       for (const candidate of chunk.candidates || []) {
         const parts = candidate.content?.parts || [];
@@ -228,8 +265,9 @@ function createNativeRoute({
       await generateWithOfferedTools(generate, {
         connection, request, reasoningEffort: variant.effort, serviceTier: variant.serviceTier,
         signal: controller.signal, cache, canRetryStream: () => !response.headersSent,
-      }, offered, forward, result);
+      }, createReply, forward, result);
       response.end();
+      if (hostStreamRetries.size) hostStreamRetries.delete(retryFingerprint());
     } catch (error) {
       if (controller.signal.aborted) {
         result.cancelled = true;
@@ -247,6 +285,8 @@ function createNativeRoute({
         const prefix = geminiRest ? 'data: ' : '';
         response.end(prefix + errorBody(retryableStream ? 503 : 400, message) + '\r\n\r\n');
       }
+    } finally {
+      if (Object.keys(phaseTools).length) result.phaseTools = phaseTools;
     }
     return result;
   }
@@ -257,7 +297,7 @@ function createNativeRoute({
     return result.catalogue;
   }
 
-  return { matches, handle, rewriteCatalogue };
+  return { matches, handle, rewriteCatalogue, modelPrefix: MODEL_PREFIX };
 }
 
 module.exports = { createNativeRoute, connectionScope, MAX_HOST_STREAM_RETRIES };

@@ -55,7 +55,7 @@ test('responses/chat discovery syncs service contextTokens automatically, replac
  const magpieSource=store.saveSource({baseUrl});
  store.saveDiscoveredModels({sourceId:magpieSource.id,models:[{id:'auto/no-ctx',contextTokens:500000}]});
  const api=createApi({store});
- assert.equal((await api('GET','/api/status')).version,'0.3.0');
+ assert.equal((await api('GET','/api/status')).version,'0.3.1');
  const discovered=await api('POST','/api/discover',{sourceId:magpieSource.id});
  assert.equal(discovered.syncedModels,1);
  assert.equal(discovered.restartRequired,true);
@@ -845,4 +845,74 @@ test('v1.3.11 engine alignment: inline attachments, Anthropic adaptive/max_token
  assert.equal(anth[0].displayName,'Claude Sonnet 4.6');
  assert.equal(anth[0].providerContextTokens,200000);
  assert.equal(anth[0].supportsImages,true);
+});
+
+test('upstream.json modules match lib/engine/*.cjs 1-to-1',()=>{
+ const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../upstream.json'),'utf8'));
+ const engineDir=path.join(__dirname,'../lib/engine');
+ const actual=fs.readdirSync(engineDir).filter(name=>name.endsWith('.cjs')).map(name=>name.slice(0,-4)).sort();
+ const declared=[...manifest.modules].sort();
+ assert.deepEqual(declared,actual);
+ assert.equal(manifest.modules.length,actual.length);
+});
+
+test('file-lock reclaims locks past staleMs even when isAlive reports true',t=>{
+ const {acquireFileLock}=require('../lib/file-lock.cjs');
+ const dir=temp(t),lock=path.join(dir,'stale.lock');
+ let clock=500_000;
+ fs.writeFileSync(lock,JSON.stringify({format:1,pid:4242,nonce:'stuck',createdAt:clock-65_000}));
+ const release=acquireFileLock(lock,'busy',{pid:1234,now:()=>clock,isAlive:()=>true,staleMs:60_000,retries:0});
+ release();
+ assert.equal(fs.existsSync(lock),false);
+});
+
+test('responses whitespace-collapsed prefix replay and checkpoint history preservation',()=>{
+ const {requestFor}=require('../lib/engine/responses.cjs');
+ const {signatureFor}=require('../lib/engine/responses-output.cjs');
+ const {PromptStability}=require('../lib/engine/prompt-stability.cjs');
+
+ const prefixMsg={type:'message',role:'assistant',content:[{type:'output_text',text:'Checking'},{type:'output_text',text:'files'}]};
+ const sig=signatureFor({type:'function_call',id:'fc_ws',call_id:'call_ws',name:'read_file',arguments:'{"path":"a.txt"}'},[prefixMsg]);
+ const payload=requestFor({baseUrl:'https://api.openai.com/v1',model:'gpt-5.4',wireApi:'chat'},{
+  contents:[
+   {role:'user',parts:[{text:'start'}]},
+   {role:'model',parts:[{text:'Earlier\n\nChecking   files'},{functionCall:{id:'call_ws',name:'read_file',args:{path:'a.txt'}},thoughtSignature:sig}]},
+   {role:'user',parts:[{functionResponse:{id:'call_ws',name:'read_file',response:{ok:true}}}]},
+  ],
+ },'medium');
+ assert.equal(payload.input[1].role,'assistant');
+ assert.equal(payload.input[1].content,'Earlier\n\n');
+ assert.deepEqual(payload.input[2],prefixMsg);
+ assert.equal(payload.input[3].type,'function_call');
+
+ const stability=new PromptStability();
+ const baseTools=[{functionDeclarations:[{name:'read_file',parameters:{type:'object'}}]}];
+ const baseContents=[{role:'user',parts:[{text:'hello'}]}];
+ stability.apply('conn-1',{systemInstruction:{parts:[{text:'sys-1'}]},contents:baseContents,tools:baseTools},{sessionId:'sess-1',describeUnavailable:true});
+ const session=[...stability.sessions.values()][0];
+ const hashesBefore=[...session.lastHashes];
+ const toolsBefore=session.lastTools;
+ stability.apply('conn-1',{systemInstruction:{parts:[{text:'sys-checkpoint'}]},contents:[...baseContents,{role:'model',parts:[{text:'ok'}]}],tools:baseTools},{sessionId:'sess-1',describeUnavailable:true,requestType:'checkpoint'});
+ assert.deepEqual(session.lastHashes,hashesBefore);
+ assert.equal(session.lastTools,toolsBefore);
+});
+
+test('unoffered-tools blocks phase transitions when allowed is undefined',()=>{
+ const {screenReply}=require('../lib/engine/unoffered-tools.cjs');
+ const phaseTools={};
+ const reply=screenReply(undefined,{phaseTools});
+ const ordinary=reply.screen({candidates:[{content:{parts:[{functionCall:{id:'c1',name:'read_file',args:{}}}]}}]});
+ assert.ok(ordinary);
+ assert.equal(reply.blocked,false);
+ const enter=reply.screen({candidates:[{content:{parts:[{functionCall:{id:'c2',name:'enter_plan_mode',args:{}}}]}}]});
+ assert.equal(enter,undefined);
+ assert.equal(reply.blocked,true);
+ assert.equal(reply.dropped,1);
+ assert.equal(phaseTools.blockedEnter,1);
+
+ const exitReply=screenReply(undefined,{phaseTools});
+ const exitChunk=exitReply.screen({candidates:[{content:{parts:[{functionCall:{id:'c3',name:'exit_plan_mode',args:{}}}]}}]});
+ assert.equal(exitChunk,undefined);
+ assert.equal(exitReply.blocked,true);
+ assert.equal(phaseTools.blockedExit,1);
 });

@@ -57,7 +57,26 @@ async function prepareNetwork(bridge) {
     process.env.AGY_NATIVE_MODELS_DATA_DIR = bridge.dataDir;
     process.env.AGY_POWERTOOLS_DATA_DIR = path.join(bridge.profileDir, 'powertools');
     const api = await import(pathToFileURL(path.join(bridge.powertoolsDir, 'api', 'network.mjs')).href);
-    const network = api.prepareHostNetwork({ apiVersion: 1, dataDir: path.join(bridge.profileDir, 'powertools'), commandLine: app.commandLine, initialSettings: readInitialSettings() });
+    const initialSettings = readInitialSettings();
+    const hostDataDir = path.join(bridge.profileDir, 'powertools');
+    let network;
+    try {
+      network = api.prepareHostNetwork({
+        apiVersion: 1,
+        dataDir: hostDataDir,
+        commandLine: app.commandLine,
+        initialSettings,
+        fallbackOnUnsupportedProxy: true,
+      });
+    } catch (error) {
+      console.warn('[native-companions] Retrying host network without initial proxy settings:', error?.message || error);
+      network = api.prepareHostNetwork({
+        apiVersion: 1,
+        dataDir: hostDataDir,
+        commandLine: app.commandLine,
+        initialSettings: initialSettings.language ? { language: initialSettings.language } : {},
+      });
+    }
     await app.whenReady();
     // setProxy applies even when the Electron session already exists. Await it
     // before the language server and native Hub begin using this connection.

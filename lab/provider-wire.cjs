@@ -583,6 +583,15 @@ function withoutForcedToolChoice(payload) {
     const { tool_choice, ...fallback } = payload;
     return fallback;
   }
+  if (choice?.type === 'any') {
+    return {
+      ...payload,
+      tool_choice: {
+        type: 'auto',
+        ...(choice.disable_parallel_tool_use ? { disable_parallel_tool_use: true } : {}),
+      },
+    };
+  }
   if (choice?.type === 'allowed_tools' && choice.mode === 'required') {
     const { tool_choice, ...fallback } = payload;
     const allowedNames = new Set((choice.tools || []).map(tool => tool?.name).filter(Boolean));
@@ -593,6 +602,20 @@ function withoutForcedToolChoice(payload) {
     return fallback;
   }
   const name = choice?.name ?? choice?.function?.name;
+  if (choice?.type === 'tool' && name) {
+    const fallback = {
+      ...payload,
+      tool_choice: {
+        type: 'auto',
+        ...(choice.disable_parallel_tool_use ? { disable_parallel_tool_use: true } : {}),
+      },
+    };
+    if (Array.isArray(payload.tools)) {
+      const tools = payload.tools.filter(tool => (tool.name ?? tool.function?.name) === name);
+      if (tools.length) fallback.tools = tools;
+    }
+    return fallback;
+  }
   if (choice?.type === 'function' && name) {
     const { tool_choice, ...fallback } = payload;
     if (Array.isArray(payload.tools)) {

@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const {
   normalizeBaseUrl, messagesFor, toolsFor, requestProviderStream, clientHeaders, generationSession,
   latestToolBatchUnpaired, toolCallSignature, isUnpairedToolHistory, parseDataImageUrl, isPlainObject,
+  isUnsupportedForcedToolChoiceError, withoutForcedToolChoice,
 } = require('./provider-wire.cjs');
 const { orderedJsonValue } = require('./canonical-json.cjs');
 const { isClaudeAdaptiveModel } = require('./reasoning.cjs');
@@ -244,14 +245,34 @@ async function generateAnthropic({
     ...clientHeaders(connection, generationSession(connection, cache?.session)),
   };
   if (connection.apiKey) headers['x-api-key'] = connection.apiKey;
-  return requestProviderStream(url, {
-    method: 'POST', headers, body: JSON.stringify(payload), signal, redirect: 'error',
-  }, {
-    apiKey: connection.apiKey, onPost, onTransportFailure, onResponseHeaders,
-    onChunk, canRetryStream, streamRetries, streamRetryDelay,
-  }, (response, emitChunk, providerIdle) => readAnthropic(response, emitChunk, {
-    onUsage, apiKey: connection.apiKey, onPhase, fallbackModel: connection.model, signal, providerIdle,
-  }));
+  let emitted = false;
+  let lastStatus = 0;
+  async function attempt(bodyPayload, handleChunk) {
+    lastStatus = 0;
+    return requestProviderStream(url, {
+      method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
+    }, {
+      apiKey: connection.apiKey, onPost, onTransportFailure, onChunk: handleChunk,
+      onResponseHeaders: (resHeaders, status) => { lastStatus = status; onResponseHeaders?.(resHeaders, status); },
+      canRetryStream, streamRetries, streamRetryDelay,
+    }, (response, emitChunk, providerIdle) => {
+      lastStatus = response.status;
+      return readAnthropic(response, emitChunk, {
+        onUsage, apiKey: connection.apiKey, onPhase, fallbackModel: connection.model, signal, providerIdle,
+      });
+    });
+  }
+  try {
+    return await attempt(payload, chunk => {
+      emitted = true;
+      return onChunk(chunk);
+    });
+  } catch (error) {
+    const fallback = !emitted && !signal?.aborted && isUnsupportedForcedToolChoiceError(lastStatus || error?.status || 0, error)
+      ? withoutForcedToolChoice(payload) : null;
+    if (!fallback) throw error;
+    return await attempt(fallback, onChunk);
+  }
 }
 
 module.exports = { ANTHROPIC_VERSION, anthropicBaseUrl, requestFor, generateAnthropic };

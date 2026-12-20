@@ -13,16 +13,23 @@ function defaultIsAlive(ownerPid) {
   }
 }
 
+function sleepSync(ms) {
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function acquireFileLock(lockPath, busyMessage = '另一个窗口正在保存配置，请稍后重试。', {
   pid = process.pid,
   now = () => Date.now(),
   isAlive = defaultIsAlive,
   legacyStaleMs = 15_000,
   staleMs = 60_000,
+  retries = 4,
+  retryDelayMs = 15,
 } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const nonce = randomUUID();
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let waitsLeft = Math.max(0, retries);
+  for (let attempt = 0; attempt < 2 + Math.max(0, retries); attempt++) {
     let fd;
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600);
@@ -59,12 +66,19 @@ function acquireFileLock(lockPath, busyMessage = '另一个窗口正在保存配
         if (owner && owner.format === 1 && Number.isInteger(owner.pid) && owner.pid > 0 && typeof owner.nonce === 'string') {
           const alive = isAlive(owner.pid);
           if (!alive) shouldUnlink = true;
-          else if (Number.isFinite(owner.createdAt) && now() - owner.createdAt >= staleMs && !isAlive(owner.pid)) shouldUnlink = true;
+          else if (Number.isFinite(owner.createdAt) && now() - owner.createdAt >= staleMs) shouldUnlink = true;
         } else if (owner !== undefined) {
           shouldUnlink = ageMs >= legacyStaleMs;
         }
       }
-      if (!shouldUnlink) throw new Error(busyMessage);
+      if (!shouldUnlink) {
+        if (waitsLeft > 0) {
+          waitsLeft -= 1;
+          sleepSync(retryDelayMs);
+          continue;
+        }
+        throw new Error(busyMessage);
+      }
       try {
         if (fs.readFileSync(lockPath, 'utf8') === saved) fs.unlinkSync(lockPath);
       } catch (unlinkError) {

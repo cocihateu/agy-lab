@@ -1,10 +1,10 @@
 // Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
 'use strict';
 
-const {
-  normalizeBaseUrl, messagesFor, toolsFor, requestProviderStream, clientHeaders, generationSession, isOpencodeUrl,
-  isUnsupportedForcedToolChoiceError, withoutForcedToolChoice,
-} = require('./provider-wire.cjs');
+const { isDeepStrictEqual } = require('node:util');
+const { normalizeBaseUrl, messagesFor, toolsFor, requestProviderStream, clientHeaders, generationSession,
+  latestToolBatchUnpaired, toolCallSignature, isUnpairedToolHistory, isOpencodeUrl,
+  isUnsupportedForcedToolChoiceError, withoutForcedToolChoice } = require('./provider-wire.cjs');
 const { isOpenAIModel } = require('./reasoning.cjs');
 const { readResponses, signatureFrom } = require('./responses-output.cjs');
 
@@ -13,19 +13,15 @@ function isCompatible(connection) {
   return connection.wireApi === 'responses';
 }
 
-function callSignatures(request) {
-  const signatures = new Map();
-  let generatedId = 0;
-  for (const content of request.contents || []) {
-    if (content.role !== 'model') continue;
-    for (const part of content.parts || []) {
-      if (!part.functionCall) continue;
-      const id = part.functionCall.id || `call_history_${++generatedId}`;
-      const metadata = signatureFrom(part.thoughtSignature);
-      if (metadata) signatures.set(id, metadata);
-    }
+function signatureForCall(call) {
+  try {
+    const metadata = signatureFrom(toolCallSignature(call));
+    if (metadata?.call.name !== call.function.name) return;
+    if (isDeepStrictEqual(JSON.parse(metadata.call.arguments || '{}'), JSON.parse(call.function.arguments))) return metadata;
+  } catch {
+    // Archived provider metadata may no longer describe the call as recorded by AGY.
+    // Keep the visible pair and omit private reasoning we cannot verify.
   }
-  return signatures;
 }
 
 function inputContent(content) {
@@ -36,54 +32,137 @@ function inputContent(content) {
   });
 }
 
+function prefixMessageParts(messages) {
+  const parts = [];
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) return null;
+    for (const part of message.content) {
+      let text;
+      if (part?.type === 'output_text') text = part.text;
+      else if (part?.type === 'refusal') text = part.refusal;
+      if (typeof text !== 'string') return null;
+      parts.push(text);
+    }
+  }
+  return parts;
+}
+
+function collapseWhitespace(text) {
+  let normalized = '';
+  const starts = [];
+  let space = -1;
+  for (let index = 0; index < text.length; index++) {
+    if (/\s/.test(text[index])) {
+      if (normalized && space < 0) space = index;
+      continue;
+    }
+    if (space >= 0) {
+      normalized += ' ';
+      starts.push(space);
+      space = -1;
+    }
+    normalized += text[index];
+    starts.push(index);
+  }
+  return { normalized, starts };
+}
+
+function matchPrefixSuffix(actual, expected, candidates) {
+  if (actual.endsWith(expected)) return actual.length - expected.length;
+  const { normalized, starts } = collapseWhitespace(actual);
+  for (const candidate of candidates) {
+    if (normalized.endsWith(candidate)) return starts[normalized.length - candidate.length];
+  }
+  return -1;
+}
+
+function originalTextOffset(input, start, offset) {
+  // The match was measured with one extra newline at each host message boundary.
+  let originalOffset = offset;
+  for (let index = start; index < input.length && offset > input[index].content.length; index++) {
+    offset -= input[index].content.length + 1;
+    originalOffset--;
+  }
+  return originalOffset;
+}
+
+function consumePrefixText(input, content, messages) {
+  if (!messages.length || (content && typeof content !== 'string')) return false;
+  const parts = prefixMessageParts(messages);
+  if (!parts) return false;
+  const expected = parts.join('');
+  if (!expected.trim()) return !content?.trim();
+
+  const candidates = [...new Set([expected, parts.join(' ')].map(text => collapseWhitespace(text).normalized))];
+  let start = input.length;
+  let actual = content || '';
+  let spaced = actual;
+  let match = matchPrefixSuffix(actual, expected, candidates);
+  // A continued reply can contain earlier commentary, and the host may split its text across turns.
+  while (match < 0 && input[start - 1]?.role === 'assistant' && typeof input[start - 1].content === 'string' &&
+      !isUnpairedToolHistory(input[start - 1])) {
+    const previous = input[--start].content;
+    actual = previous + actual;
+    spaced = spaced ? `${previous}\n${spaced}` : previous;
+    match = matchPrefixSuffix(actual, expected, candidates);
+    if (match < 0) {
+      const spacedMatch = matchPrefixSuffix(spaced, expected, candidates);
+      if (spacedMatch >= 0) match = originalTextOffset(input, start, spacedMatch);
+    }
+  }
+  if (match < 0) return false;
+  input.length = start;
+  const earlier = actual.slice(0, match);
+  if (earlier) input.push({ role: 'assistant', content: earlier });
+  return true;
+}
+
 function replayPrefix(input, content, prefix) {
-  const messages = prefix.filter(item => item.type === 'message');
-  if (!messages.length) {
-    if (content) input.push({ role: 'assistant', content: inputContent(content) });
+  if (consumePrefixText(input, content, prefix.filter(item => item.type === 'message'))) {
     input.push(...prefix);
     return;
   }
-  const expected = messages.flatMap(item => item.content).map(part => {
-    if (part.type === 'output_text') return part.text;
-    if (part.type === 'refusal') return part.refusal;
-    throw new Error(`Unsupported assistant message content: ${part.type}`);
-  }).join('');
-  if (content && typeof content !== 'string') throw new Error('Cannot replay this assistant message');
-  let actual = content || '';
-  while (actual.length < expected.length && input.at(-1)?.role === 'assistant' &&
-         typeof input.at(-1).content === 'string') {
-    actual = input.pop().content + actual;
-  }
-  // A reply continued after a rejected tool call reaches the host as one message, so it can
-  // start with text that precedes the provider's own message.
-  if (!actual.endsWith(expected)) throw new Error('Cannot replay the assistant message preceding this tool call');
-  const earlier = actual.slice(0, actual.length - expected.length);
-  if (earlier) input.push({ role: 'assistant', content: earlier });
-  input.push(...prefix);
+  if (content) input.push({ role: 'assistant', content: inputContent(content) });
+  input.push(...prefix.filter(item => item.type !== 'message'));
 }
 
-function inputFor(request, historyUpdates, updateRole, stringifyToolValue) {
-  const signatures = callSignatures(request);
+function consumeMergedPrefix(input, content, signatures) {
+  // The host presents the visible text for a generation before its batch of tool calls.
+  // Match the entire signed text before replaying commentary at each original call boundary.
+  if (signatures.length < 2 || signatures.some(metadata => !metadata)) return false;
+  if (!signatures.slice(1).some(({ prefix }) => prefix.some(item => item.type === 'message'))) return false;
+  const messages = signatures.flatMap(({ prefix }) => prefix.filter(item => item.type === 'message'));
+  return consumePrefixText(input, content, messages);
+}
+
+function inputFor(messages) {
   const originalCallIds = new Map();
   const input = [];
-  for (const message of messagesFor(request, historyUpdates, updateRole, stringifyToolValue)) {
+  for (const message of messages) {
     if (message.role === 'tool') {
       input.push({
         type: 'function_call_output',
         call_id: originalCallIds.get(message.tool_call_id) || message.tool_call_id,
         output: message.content,
       });
+      originalCallIds.delete(message.tool_call_id);
       continue;
     }
-    if (message.role !== 'assistant') {
-      input.push({ role: message.role, content: inputContent(message.content) });
+    if (message.role !== 'assistant' || isUnpairedToolHistory(message)) {
+      // Preserve the identity of tool history notes so replay cannot consume them as commentary.
+      message.content = inputContent(message.content);
+      input.push(message);
       continue;
     }
     let content = message.content;
-    for (const call of message.tool_calls || []) {
-      const metadata = signatures.get(call.id);
+    const calls = message.tool_calls || [];
+    const metadataByCall = calls.map(signatureForCall);
+    const merged = consumeMergedPrefix(input, content, metadataByCall);
+    for (const [index, call] of calls.entries()) {
+      const metadata = metadataByCall[index];
       if (metadata) {
-        replayPrefix(input, content, metadata.prefix);
+        if (merged) input.push(...metadata.prefix);
+        else replayPrefix(input, content, metadata.prefix);
         input.push(metadata.call);
         originalCallIds.set(call.id, metadata.call.call_id);
       } else {
@@ -128,9 +207,9 @@ function toolFields(request, allowedTools) {
   };
 }
 
-// `cache` carries the prompt-cache key, the callable tools when `request.tools` is a stable
-// superset, and a system-instruction update to append after the history.
-function requestFor(connection, request, effort, cache = {}, serviceTier) {
+// `cache` carries the prompt-cache key, callable tools for a stable tool superset,
+// and checkpointed instruction updates to insert at history boundaries.
+function requestFor(connection, request, effort, cache = {}) {
   if (!connection?.model) throw new Error('A model name is required');
   if (request.generationConfig?.responseMimeType &&
       request.generationConfig.responseMimeType !== 'text/plain') {
@@ -138,19 +217,20 @@ function requestFor(connection, request, effort, cache = {}, serviceTier) {
   }
   // Other providers may not accept developer messages after the history.
   const updateRole = isCompatible(connection) ? 'user' : 'developer';
-  const input = inputFor(request, cache.historyUpdates, updateRole);
-  if (cache.systemUpdate) input.push({ role: updateRole, content: cache.systemUpdate });
+  const messages = messagesFor(request, cache.historyUpdates, updateRole, { ignorePlainThoughts: true });
+  const input = inputFor(messages);
   const tools = toolFields(request, cache.allowedTools);
+  const singleToolCall = Boolean(tools.tools) && tools.tool_choice !== 'none' && latestToolBatchUnpaired(messages);
   const payload = {
     model: connection.model,
     input,
     store: false,
     stream: true,
-    // The AGY language server discards call IDs from tool results.
-    parallel_tool_calls: false,
   };
-  // Compatible gateways may reject OpenAI's optional request fields. Any encrypted reasoning
-  // they return is still replayed with the corresponding tool call.
+  if (singleToolCall && !isCompatible(connection)) payload.parallel_tool_calls = false;
+  // Compatible gateways may reject OpenAI's optional request fields. OpenAI/Codex models on
+  // third-party Responses relays still receive `prompt_cache_key` for sticky caching; any
+  // encrypted reasoning they return is still replayed with the corresponding tool call.
   if (!isCompatible(connection)) {
     payload.include = ['reasoning.encrypted_content'];
     if (cache.key) payload.prompt_cache_key = cache.key;
@@ -167,12 +247,12 @@ function requestFor(connection, request, effort, cache = {}, serviceTier) {
 }
 
 async function generateResponses({
-  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, serviceTier, cache,
+  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, cache,
   canRetryStream, streamRetries, streamRetryDelay,
 }) {
   const openai = !isCompatible(connection);
   const url = normalizeBaseUrl(connection?.baseUrl) + '/responses';
-  const payload = requestFor(connection, request, reasoningEffort, cache, serviceTier);
+  const payload = requestFor(connection, request, reasoningEffort, cache);
   const headers = {
     'content-type': 'application/json',
     accept: 'text/event-stream',
@@ -193,6 +273,7 @@ async function generateResponses({
       lastStatus = response.status;
       return readResponses(response, emitChunk, {
         openai, apiKey: connection.apiKey, signal, onUsage, onPhase, fallbackModel: connection.model, providerIdle,
+        callableTools: bodyPayload.tool_choice === 'none' ? undefined : bodyPayload.tool_choice?.tools ?? bodyPayload.tools,
       });
     });
   }

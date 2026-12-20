@@ -187,12 +187,15 @@ function createConnectionsStore({ dataDir = pluginDataDir(), encryption = defaul
   }
   function saveDiscoveredModels(input) {
     if (!input || !Array.isArray(input.models) || !input.models.length || input.models.length > 500) throw new Error('请选择要添加的模型。');
+    const explicitApiKeyEnv = input.apiKeyEnv ? envName(input.apiKeyEnv) : undefined;
+    // Run DPAPI sealing outside the file lock so slow PowerShell calls do not block other writers.
+    const sealedInputKey = !explicitApiKeyEnv && input.apiKey ? encryption.seal(text(input.apiKey, 'API Key', 4096)) : undefined;
     return mutate(rows => {
       const source = input.sourceId ? profiles.record(input.sourceId) : input.connectionId ? connectionSource(find(rows, input.connectionId)) : undefined;
       const baseUrl = source?.baseUrl || endpoint(input.baseUrl);
       let key = source?.key, apiKeyEnv = source?.apiKeyEnv;
-      if (input.apiKeyEnv) { apiKeyEnv = envName(input.apiKeyEnv); key = undefined; }
-      else if (input.apiKey) { key = encryption.seal(text(input.apiKey, 'API Key', 4096)); apiKeyEnv = undefined; }
+      if (explicitApiKeyEnv !== undefined) { apiKeyEnv = explicitApiKeyEnv; key = undefined; }
+      else if (sealedInputKey !== undefined) { key = sealedInputKey; apiKeyEnv = undefined; }
       const requestedWireApi = input.wireApi;
       if (requestedWireApi !== undefined && !WIRE_APIS.includes(requestedWireApi)) throw new Error('接口格式无效。');
       const effectiveWireApi = requestedWireApi || source?.wireApi || 'chat';

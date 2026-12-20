@@ -35,6 +35,33 @@ function verifyFiles(directory, files) {
   walk(directory);
   if (expected.size) throw Error('Promoted update is incomplete');
 }
+function relocateBackup(backupPath, dataDir, oldVersion) {
+  let dest;
+  let created = false;
+  try {
+    const backupsDir = path.join(path.resolve(dataDir), 'backups');
+    fs.mkdirSync(backupsDir, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(backupsDir).isSymbolicLink()) return backupPath;
+    const suffix = path.basename(backupPath).replace(/^\.powertools-native-backup-/, '');
+    const safeVer = String(oldVersion || 'previous').replace(/[^a-zA-Z0-9._-]/g, '_');
+    dest = path.join(backupsDir, `agy-powertools-${safeVer}-${suffix}`);
+    try {
+      fs.renameSync(backupPath, dest);
+      return dest;
+    } catch (error) {
+      if (error?.code !== 'EXDEV') throw error;
+      if (fs.existsSync(dest)) return backupPath;
+      created = true;
+      fs.cpSync(backupPath, dest, { recursive: true, force: false, errorOnExist: true });
+      if (!fs.existsSync(path.join(dest, 'plugin.json'))) throw Error('Backup copy incomplete');
+      fs.rmSync(backupPath, { recursive: true, force: true });
+      return dest;
+    }
+  } catch {
+    if (created && dest) try { fs.rmSync(dest, { recursive: true, force: true }); } catch {}
+    return backupPath;
+  }
+}
 function recoverCompanionUpdate({ pluginDir, dataDir }) {
   const pending = path.join(dataDir, 'pending-native-update.json');
   if (!fs.existsSync(pending)) return { recovered: false };
@@ -55,7 +82,8 @@ function recoverCompanionUpdate({ pluginDir, dataDir }) {
   if (current === plan.version && identity(plan.backup) === plan.oldVersion && !fs.existsSync(plan.stage)) {
     verifyFiles(root, plan.files);
     fs.unlinkSync(pending);
-    return { recovered: true, action: 'completed-promotion' };
+    const backup = relocateBackup(plan.backup, dataDir, plan.oldVersion);
+    return { recovered: true, action: 'completed-promotion', backup };
   }
   return { recovered: false };
 }

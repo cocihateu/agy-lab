@@ -12,7 +12,7 @@ function createApi({ store = createConnectionsStore(), engines = { discoverModel
   return async function dispatch(method, route, body = {}) {
     try {
       if (method === 'GET' && route === '/api/connections') return { connections: store.describeConnections() };
-      if (method === 'GET' && route === '/api/status') return { ...store.describeConfiguration(), nativeHostRequired: true, version: '0.3.0', apiVersion: 1 };
+      if (method === 'GET' && route === '/api/status') return { ...store.describeConfiguration(), nativeHostRequired: true, version: '0.3.1', apiVersion: 1 };
       if (method === 'GET' && route === '/api/sources') return store.listSources();
       if (method !== 'POST') throw new Error('未知接口。');
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('请求参数无效。');

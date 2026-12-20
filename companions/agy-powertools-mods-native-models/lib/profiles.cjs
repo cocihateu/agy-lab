@@ -117,6 +117,18 @@ function createProfilesStore({ dataDir, encryption, env, legacyRecords = () => [
   }
   function save(input) {
     ensureLegacy();
+    let explicitApiKeyEnv;
+    let sealedInputKey;
+    if (input.apiKeyEnv) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(input.apiKeyEnv)) throw Error('API Key 环境变量名无效。');
+      explicitApiKeyEnv = input.apiKeyEnv;
+    } else if (input.apiKey) {
+      if (typeof input.apiKey !== 'string' || input.apiKey.length > 4096 || /[\x00-\x1f\x7f]/.test(input.apiKey)) {
+        throw Error('API Key 无效。');
+      }
+      // Run DPAPI sealing outside the file lock so slow PowerShell calls do not block other writers.
+      sealedInputKey = encryption.seal(input.apiKey.trim());
+    }
     return mutate(state => {
       let row = input.sourceId ? state.profiles.find(x => x.id === input.sourceId) : undefined;
       if (input.sourceId && !row) throw Error('该服务连接已不存在。');
@@ -135,15 +147,11 @@ function createProfilesStore({ dataDir, encryption, env, legacyRecords = () => [
         if (!WIRE_APIS.includes(input.wireApi)) throw Error('接口格式无效。');
         row.wireApi = input.wireApi;
       }
-      if (input.apiKeyEnv) {
-        if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(input.apiKeyEnv)) throw Error('API Key 环境变量名无效。');
-        row.apiKeyEnv = input.apiKeyEnv;
+      if (explicitApiKeyEnv !== undefined) {
+        row.apiKeyEnv = explicitApiKeyEnv;
         delete row.key;
-      } else if (input.apiKey) {
-        if (typeof input.apiKey !== 'string' || input.apiKey.length > 4096 || /[\x00-\x1f\x7f]/.test(input.apiKey)) {
-          throw Error('API Key 无效。');
-        }
-        row.key = encryption.seal(input.apiKey.trim());
+      } else if (sealedInputKey !== undefined) {
+        row.key = sealedInputKey;
         delete row.apiKeyEnv;
       }
       // An empty password field means retain the saved credential, not erase it.
