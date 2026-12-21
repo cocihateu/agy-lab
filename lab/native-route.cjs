@@ -16,6 +16,7 @@ const { LIMIT_EXCEEDED_CODES } = require('./chatgpt-quota.cjs');
 const { cacheSample } = require('./provider-usage.cjs');
 const { extractConversationId, declaredToolNames } = require('./external-activity.cjs');
 const { normalizeBaseUrl } = require('./provider-wire.cjs');
+const { adaptHistoryAttachments } = require('./history-attachments.cjs');
 
 const MAX_HOST_STREAM_RETRIES = 2;
 const HOST_RETRY_WINDOW_MS = 120_000;
@@ -219,6 +220,7 @@ function createNativeRoute({
       signatureContext = await signatures.track({
         connectionId, sessionId: cliReferences ? original.sessionId : sessionId, cliReferences,
       }, original.contents);
+      adaptHistoryAttachments(original.contents, variant.supportsImages === true);
       prepared = await cacheFor(connection, original, variant.effort, stability,
         { connectionId: cacheScope, stabilityId, sessionId }, envelope.requestType);
     } catch (error) {

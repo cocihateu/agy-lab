@@ -66,17 +66,17 @@ Update with `agy-lab update --check` / `agy-lab update`. For ChatGPT subscriptio
 
 | Platform / Target | Supported Official Versions | Status |
 | --- | --- | --- |
-| **macOS Apple Silicon** | `2.35.1`–`2.40.0`, `2.41.1`–`2.41.2` | Verified on real hardware |
-| **macOS Intel** | `2.36.0`–`2.40.0`, `2.41.1`–`2.41.2` | Build & Rosetta launch verified; post-login unverified |
-| **Windows x64** | `2.35.1`–`2.40.0`, `2.41.1`–`2.41.2` | Build & signed-out launch verified; post-login unverified |
-| **Windows ARM64** | `2.39.0`–`2.40.0`, `2.41.1`–`2.41.2` | Experimental (real-device verification pending) |
-| **Windows WSL 2** | x64: `2.36.0`–`2.40.0`, `2.41.1`–`2.41.2`; ARM64: `2.39.0`–`2.40.0`, `2.41.1`–`2.41.2` | Experimental (Standard / Google Import; ARM64 unverified on real hardware) |
-| **Linux x64** | `2.36.0`–`2.40.0`, `2.41.1`–`2.41.2` | Experimental (build & Xvfb launch verified) |
-| **Linux ARM64** | `2.39.0`–`2.40.0`, `2.41.1`–`2.41.2` | Experimental (real-device verification pending) |
-| **SSH Remote Hosts** | Linux x64: `2.36.0`–`2.40.0`, `2.41.1`–`2.41.2`; ARM64: `2.39.0`–`2.40.0`, `2.41.1`–`2.41.2` | Experimental (unverified on real hosts) |
+| **macOS Apple Silicon** | `2.35.1`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` | Verified on real hardware |
+| **macOS Intel** | `2.36.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` | Build & Rosetta launch verified; post-login unverified |
+| **Windows x64** | `2.35.1`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` | Build & signed-out launch verified; post-login unverified |
+| **Windows ARM64** | `2.39.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` | Experimental (real-device verification pending) |
+| **Windows WSL 2** | x64: `2.36.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0`; ARM64: `2.39.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` | Experimental (Standard / Google Import; ARM64 unverified on real hardware) |
+| **Linux x64** | `2.36.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` | Experimental (build & Xvfb launch verified) |
+| **Linux ARM64** | `2.39.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` | Experimental (real-device verification pending) |
+| **SSH Remote Hosts** | Linux x64: `2.36.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0`; ARM64: `2.39.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` | Experimental (unverified on real hosts) |
 | **Standalone CLI (`agy-lab`)** | `1.5.16`, `1.5.25`–`1.5.32` | Both `local` and `google` on macOS (Apple Silicon and Intel), Windows and Linux (x64 and ARM64). Google mode requires `1.5.32` on Intel Macs and Linux x64 musl. |
 
-The existing hardware and launch verification in the status column applies to `2.39.0` or earlier. Builds for `2.40.0`, `2.41.1` and `2.41.2` have been verified on all six targets. Real accounts, UI and device-specific behavior still need testing. The installer does not support `2.40.1` or `2.41.0`.
+The existing hardware and launch verification in the status column applies to `2.39.0` or earlier. Patch verification for `2.40.0`, `2.41.1`, `2.41.2` and `2.42.0` passes on all six targets. Real accounts, UI and device-specific behavior still need testing (`2.42.0` standalone `--zh` requires an updated upstream Chinese pack). The installer does not support `2.40.1` or `2.41.0`.
 
 ---
 

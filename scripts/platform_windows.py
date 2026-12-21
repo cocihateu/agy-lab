@@ -97,6 +97,10 @@ WINDOWS_ARM64_INPUT_SHA256 = {
         "app.asar": ANTIGRAVITY_2412_ASAR_SHA256,
         "bin/language_server.exe": "cf846dc584c0af6ac4a294a0ade65c39088496cca0ce9f503f370627b42d7f24",
     },
+    "2.42.0": {
+        "app.asar": ANTIGRAVITY_2420_ASAR_SHA256,
+        "bin/language_server.exe": "fc1ad029e0bb07c6aa5799114608e669a4b6f4d89fab465f7aa64e3157f7846c",
+    },
 }
 # The updater uses this same inventory to wait for all native helpers before rebuilding.
 for _version, _architectures in WINDOWS_HELPER_SHA256.items():

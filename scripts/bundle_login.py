@@ -284,6 +284,30 @@ MACOS_2_41_2 = MacLayout(
     pointers=(MacPointer(0x8895160, "plugin"), MacPointer(0x8895170, "byok")),
 )
 
+MACOS_2_42_0 = MacLayout(
+    cave_offset=0x8F98C00,
+    native_account_offset=0x3FAE087,
+    native_fallback_offset=0x3F4D2F3,
+    native_plugin_offset=0x405C04F,
+    native_byok_offset=0x402331D,
+    native_unified_offset=0x405B281,
+    loads=(
+        MacLoad(0x1ED07C4, "e00601d0001c0291610180d2", 0, "account"),
+        MacLoad(0x1ED07E0, "e00601d0001c0291610180d2", 0, "account"),
+        MacLoad(0x1ED0810, "e20601d0421c0291630180d2", 2, "account"),
+        MacLoad(0x1ED0928, "480c01f008050a91690280d2", 8, "unified"),
+        MacLoad(0xD8C504, "039101d0631c0291640180d2", 3, "account"),
+        MacLoad(0xD8C9E4, "039101d0631c0291640180d2", 3, "account"),
+        MacLoad(0xD8DE58, "039101b0631c0291640180d2", 3, "account"),
+        MacLoad(0x1011708, "e37c01b0631c0291640180d2", 3, "account"),
+        MacLoad(0x1E43E84, "450801d0a5cc0b91e60b40b2", 5, "fallback", 6),
+        MacLoad(0x1E87A3C, "250601d0a5cc0b91e60b40b2", 5, "fallback", 6),
+        MacLoad(0x1E90628, "e30501b063cc0b91e40b40b2", 3, "fallback", 4),
+        MacLoad(0xD8C154, "81960190213c0191620280d2", 1, "plugin"),
+    ),
+    pointers=(MacPointer(0x8FADC10, "plugin"), MacPointer(0x8FADC20, "byok")),
+)
+
 MACOS_LAYOUTS = {
     "2.35.1": MACOS_2_35,
     "2.35.2": MACOS_2_35,
@@ -294,6 +318,7 @@ MACOS_LAYOUTS = {
     "2.40.0": MACOS_2_40,
     "2.41.1": MACOS_2_41_1,
     "2.41.2": MACOS_2_41_2,
+    "2.42.0": MACOS_2_42_0,
 }
 
 
@@ -751,6 +776,32 @@ WINDOWS_ARM64_LAYOUTS = {
         pointers=(
             Arm64Pointer(0x49DD640, "plugin", "authstore.newUnscopedPluginAuthStore"),
             Arm64Pointer(0x49DD650, "byok", "authstore.NewGeminiAPIKeyStore"),
+        ),
+    ),
+    "2.42.0": Arm64Layout(
+        cave_rva=0xDF76080,
+        native_account_rva=0x43979F2,
+        native_fallback_rva=0x4336CED,
+        native_plugin_rva=0x444697D,
+        native_byok_rva=0x440D495,
+        native_unified_rva=0x4445BAF,
+        loads=(
+            Arm64Load(0x2171754, "201101d000c82791610180d2", 0, "account", function="authclient.NewAuthClient"),
+            Arm64Load(0x2171770, "201101d000c82791610180d2", 0, "account", function="authclient.NewAuthClient"),
+            Arm64Load(0x21717A0, "221101d042c82791630180d2", 2, "account", function="authclient.NewAuthClient"),
+            Arm64Load(0x21718B8, "a816019008bd2e91690280d2", 8, "unified", function="authclient.NewAuthClient"),
+            Arm64Load(0xF8CBC4, "43a001f063c82791640180d2", 3, "account", function="authstore.pluginFallbackPath"),
+            Arm64Load(0xF8D0A4, "43a001d063c82791640180d2", 3, "account", function="authstore.geminiAPIKeyFallbackPath"),
+            Arm64Load(0xF8E518, "43a001b063c82791640180d2", 3, "account", function="authstore.scopeFilePath"),
+            Arm64Load(0x1212338, "238c01b063c82791640180d2", 3, "account", function="sandboxproxy.defaultNeedsAuthCachePath"),
+            Arm64Load(0x20E4E04, "851201d0a5b43391e60b40b2", 5, "fallback", 6, "codeassistclient.DefaultKeyringMarkerPath"),
+            Arm64Load(0x21289C0, "651001d0a5b43391e60b40b2", 5, "fallback", 6, "codeassistclient.DefaultUnifiedSessionFlagPath"),
+            Arm64Load(0x21315B8, "231001b063b43391e40b40b2", 3, "fallback", 4, "codeassistclient.DefaultTokenFilePath"),
+            Arm64Load(0xF8C814, "c1a501d021f42591620280d2", 1, "plugin", function="authstore.keychainAvailable"),
+        ),
+        pointers=(
+            Arm64Pointer(0x4DB1B40, "plugin", "authstore.newUnscopedPluginAuthStore"),
+            Arm64Pointer(0x4DB1B50, "byok", "authstore.NewGeminiAPIKeyStore"),
         ),
     ),
 }
