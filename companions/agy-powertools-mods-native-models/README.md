@@ -1,4 +1,4 @@
-# 原生模型伴生扩展 0.3.1
+# 原生模型伴生扩展 0.3.2
 
 独立维护的 Powertools 伴生插件，接入 Magpie 等 OpenAI 兼容服务。支持 Chat Completions / Responses、推理档位、模型上下文和仅编排选项。模型显示名称不拼接接口地址，服务地址和 API Key 可保存复用。
 

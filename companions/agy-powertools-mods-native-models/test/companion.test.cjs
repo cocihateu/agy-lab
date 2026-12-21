@@ -55,7 +55,7 @@ test('responses/chat discovery syncs service contextTokens automatically, replac
  const magpieSource=store.saveSource({baseUrl});
  store.saveDiscoveredModels({sourceId:magpieSource.id,models:[{id:'auto/no-ctx',contextTokens:500000}]});
  const api=createApi({store});
- assert.equal((await api('GET','/api/status')).version,'0.3.1');
+ assert.equal((await api('GET','/api/status')).version,'0.3.2');
  const discovered=await api('POST','/api/discover',{sourceId:magpieSource.id});
  assert.equal(discovered.syncedModels,1);
  assert.equal(discovered.restartRequired,true);
@@ -915,4 +915,81 @@ test('unoffered-tools blocks phase transitions when allowed is undefined',()=>{
  assert.equal(exitChunk,undefined);
  assert.equal(exitReply.blocked,true);
  assert.equal(phaseTools.blockedExit,1);
+});
+
+test('v1.3.13 engine sync: history attachments, Hy4 icons, cumulative Gemini usage, extendsBatch, and nameless tools guard',async t=>{
+ const {adaptHistoryAttachments}=require('../lib/engine/history-attachments.cjs');
+ const {messagesFor,classifyInlineAttachment}=require('../lib/engine/provider-wire.cjs');
+ const {iconDetailsFor,PROVIDER_ICONS}=require('../lib/engine/native-model-icons.cjs');
+ const {readGemini}=require('../lib/engine/gemini-output.cjs');
+ const {PromptStability}=require('../lib/engine/prompt-stability.cjs');
+
+ // 1. classifyInlineAttachment + history-attachments omission/preservation
+ assert.deepEqual(classifyInlineAttachment('image/jpg; charset=utf-8'),{mime:'image/jpeg',kind:'image'});
+ assert.deepEqual(classifyInlineAttachment('application/json'),{mime:'application/json',kind:'text'});
+ assert.deepEqual(classifyInlineAttachment('application/pdf'),{mime:'application/pdf',kind:'unsupported'});
+ const makeHistory=()=>[
+  {role:'user',parts:[
+   {inlineData:{mimeType:'text/plain',data:Buffer.from('hi').toString('base64')}},
+   {inlineData:{mimeType:'image/png',data:Buffer.from('png').toString('base64')}},
+   {inlineData:{mimeType:'application/pdf',data:Buffer.from('pdf').toString('base64')}},
+   {fileData:{mimeType:'image/png',fileUri:'file:///old.png'}},
+  ]},
+  {role:'model',parts:[{functionCall:{id:'c1',name:'read_img',args:{}}}]},
+  {role:'user',parts:[
+   {functionResponse:{id:'c1',name:'read_img',response:{ok:true},parts:[{inlineData:{mimeType:'image/png',data:Buffer.from('tool-png').toString('base64')}}]}},
+   {inlineData:{mimeType:'application/pdf',data:Buffer.from('current-pdf').toString('base64')}},
+  ]},
+ ];
+ const noImg=makeHistory();
+ adaptHistoryAttachments(noImg,false);
+ assert.ok(noImg[0].parts[0].inlineData,'history text attachment preserved');
+ assert.match(noImg[0].parts[1].text,/omitted/);
+ assert.match(noImg[0].parts[2].text,/omitted/);
+ assert.match(noImg[0].parts[3].text,/omitted/);
+ assert.match(noImg[2].parts[0].functionResponse.parts[0].text,/omitted/,'tool result attachment in final entry omitted');
+ assert.equal(noImg[2].parts[1].inlineData.mimeType,'application/pdf','current prompt direct upload preserved');
+ const withImg=makeHistory();
+ adaptHistoryAttachments(withImg,true);
+ assert.ok(withImg[0].parts[1].inlineData,'history image preserved when supportsImages=true');
+ assert.ok(withImg[2].parts[0].functionResponse.parts[0].inlineData,'tool image preserved when supportsImages=true');
+
+ // 2. Three-stage icon rules including Hy4, vendor namespaces, Bedrock, and single-vendor hosts
+ assert.equal(iconDetailsFor({model:'hy4'}),PROVIDER_ICONS.hunyuan);
+ assert.equal(iconDetailsFor({model:'tencent/hy-turbo'}),PROVIDER_ICONS.hunyuan);
+ assert.equal(iconDetailsFor({model:'openrouter/deepseek/r1'}),PROVIDER_ICONS.deepseek);
+ assert.equal(iconDetailsFor({model:'us.anthropic.claude-sonnet-4-6-v1:0'}),PROVIDER_ICONS.claude);
+ assert.equal(iconDetailsFor({model:'custom-model',baseUrl:'https://dashscope-intl.aliyuncs.com/compatible-mode/v1'}),PROVIDER_ICONS.qwen);
+
+ // 3. Cumulative Gemini output usage counts across separate SSE frames
+ const sseBody=[
+  {candidates:[{index:0,content:{role:'model',parts:[{text:'part1'}]}}],usageMetadata:{promptTokenCount:10,candidatesTokenCount:4}},
+  {candidates:[{index:0,content:{role:'model',parts:[{text:'part2'}]},finishReason:'STOP'}],usageMetadata:{promptTokenCount:10,thoughtsTokenCount:6,totalTokenCount:20}},
+ ].map(e=>`data: ${JSON.stringify(e)}\n\n`).join('');
+ const usageReports=[];
+ await readGemini(new Response(sseBody,{status:200,headers:{'content-type':'text/event-stream'}}),()=>{},{
+  onUsage:u=>usageReports.push(u),
+  fallbackModel:'gemini-2.5-pro',
+ });
+ assert.equal(usageReports.at(-1).outputTokenCount,10,'candidates (4) + thoughts (6) accumulated across frames');
+ assert.equal(usageReports.at(-1).thoughtsTokenCount,6);
+
+ // 4. Consecutive call-only model messages merge into one assistant tool batch
+ const merged=messagesFor({contents:[
+  {role:'user',parts:[{text:'go'}]},
+  {role:'model',parts:[{functionCall:{id:'a1',name:'read_a',args:{}}}]},
+  {role:'model',parts:[{functionCall:{id:'a2',name:'read_b',args:{}}}]},
+  {role:'user',parts:[
+   {functionResponse:{id:'a1',name:'read_a',response:{ok:1}}},
+   {functionResponse:{id:'a2',name:'read_b',response:{ok:2}}},
+  ]},
+ ]});
+ assert.equal(merged.filter(m=>m.role==='assistant').length,1);
+ assert.deepEqual(merged.find(m=>m.role==='assistant').tool_calls.map(c=>c.id),['a1','a2']);
+
+ // 5. PromptStability skips caching when any offered tool omits its name
+ const stability=new PromptStability();
+ const badReq={contents:[{role:'user',parts:[{text:'hi'}]}],tools:[{functionDeclarations:[{name:''}]}]};
+ assert.deepEqual(stability.apply('conn-bad',badReq,{sessionId:'s-bad',describeUnavailable:true}),{request:badReq});
+ assert.equal(stability.sessions.size,0);
 });
