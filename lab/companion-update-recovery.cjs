@@ -70,8 +70,17 @@ function recoverCompanionUpdate({ pluginDir, dataDir }) {
   const plan = JSON.parse(fs.readFileSync(pending, 'utf8'));
   const root = path.resolve(pluginDir);
   if (plan.format !== 1 || plan.pluginDir !== root) throw Error('Update target mismatch');
-  for (const [key, pattern] of [['stage', /^\.powertools-native-update-[a-f0-9-]{36}$/], ['backup', /^\.powertools-native-backup-[a-f0-9-]{36}$/]]) {
-    if (typeof plan[key] !== 'string' || path.dirname(plan[key]) !== path.dirname(root) || !pattern.test(path.basename(plan[key]))) throw Error('Update recovery path escaped plugin parent');
+  const stagingDir = path.join(path.resolve(dataDir), 'staging');
+  const stageParent = typeof plan.stage === 'string' ? path.dirname(plan.stage) : '';
+  const allowedStageParent = stageParent === path.dirname(root) || stageParent === stagingDir;
+  if (!allowedStageParent || !/^\.powertools-native-update-[a-f0-9-]{36}$/.test(path.basename(plan.stage))) {
+    throw Error('Update recovery path escaped plugin parent');
+  }
+  if (stageParent === stagingDir && fs.existsSync(stagingDir) && fs.lstatSync(stagingDir).isSymbolicLink()) {
+    throw Error('Update recovery path escaped plugin parent');
+  }
+  if (typeof plan.backup !== 'string' || path.dirname(plan.backup) !== path.dirname(root) || !/^\.powertools-native-backup-[a-f0-9-]{36}$/.test(path.basename(plan.backup))) {
+    throw Error('Update recovery path escaped plugin parent');
   }
   const current = identity(root);
   if (current === null) {

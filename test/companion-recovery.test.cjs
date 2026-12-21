@@ -19,3 +19,26 @@ test('promotion does not leave the old CommonJS updater cached on the first new 
  fs.writeFileSync(path.join(f.pluginDir,'api','desktop-host.mjs'),"import updater from './host-update.cjs';export const version=updater.version;");
  const loaded=await import(pathToFileURL(path.join(f.pluginDir,'api','desktop-host.mjs')).href);assert.equal(loaded.version,'new');
 });
+
+test('recovery supports staged updates under dataDir/staging and rejects escaped stage paths',t=>{
+ const f1=fixture(t);const staged1=path.join(f1.dataDir,'staging',path.basename(f1.stage));
+ fs.mkdirSync(path.dirname(staged1),{recursive:true});packageAt(f1.backup,'1.0.0');const files1=packageAt(staged1,'1.0.1');
+ plan({...f1,stage:staged1},files1);
+ assert.equal(recoverCompanionUpdate(f1).action,'restored-before-promotion');
+ assert.equal(JSON.parse(fs.readFileSync(path.join(f1.pluginDir,'plugin.json'))).version,'1.0.0');
+ assert.ok(fs.existsSync(staged1));assert.ok(fs.existsSync(f1.pending));
+
+ const f2=fixture(t);const staged2=path.join(f2.dataDir,'staging',path.basename(f2.stage));
+ fs.mkdirSync(path.dirname(staged2),{recursive:true});packageAt(f2.backup,'1.0.0');const files2=packageAt(f2.pluginDir,'1.0.1');
+ plan({...f2,stage:staged2},files2);
+ const done=recoverCompanionUpdate(f2);
+ assert.equal(done.action,'completed-promotion');
+ assert.equal(path.dirname(done.backup),path.join(f2.dataDir,'backups'));
+ assert.equal(fs.existsSync(f2.pending),false);assert.equal(fs.existsSync(f2.backup),false);
+
+ const f3=fixture(t);const escaped=path.join(f3.dataDir,'other',path.basename(f3.stage));
+ packageAt(f3.backup,'1.0.0');const files3=packageAt(f3.pluginDir,'1.0.1');
+ plan({...f3,stage:escaped},files3);
+ assert.throws(()=>recoverCompanionUpdate(f3),/escaped/);
+ assert.ok(fs.existsSync(f3.pluginDir));assert.ok(fs.existsSync(f3.pending));
+});
