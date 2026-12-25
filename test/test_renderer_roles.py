@@ -923,3 +923,12 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
         patched = patch_source(source)
         self.assertIn('veKey:r?"v211":void 0', patched)
         self.assertIn('cc===null?agyLabRoleMessage:', patched)
+
+    def test_243_effort_label_formatter_preserves_localized_lookup(self):
+        source = (NATIVE_PICKER + MODERN_REQUEST).replace(
+            'function formatEffort(a,b,c){if(b=effortMeta.get(b))if(c=(c=lookupEffort(b,c))?b.groupsByKey.get(c.groupKey)?.labels.get(a):void 0)return c;return(Object.hasOwn(effortFallback,a)?effortFallback[a]:void 0)??a}',
+            'function formatEffort(a,b,c){if(b=effortMeta.get(b))if(c=(c=lookupEffort(b,c))?b.groupsByKey.get(c.groupKey)?.labels.get(a):void 0)return localizeEffort(c)??c;return fallbackEffort(a)??a}',
+        )
+        patched = patch_source(source)
+        self.assertIn('return agyLabNormalizeTooltipEffort(localizeEffort(c)??c);', patched)
+        self.assertIn('return agyLabNormalizeTooltipEffort(fallbackEffort(a)??a)}', patched)

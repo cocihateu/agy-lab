@@ -70,14 +70,14 @@ def patch_effort_labels(source):
         rf'(?<![\w$])function (?P<fn>{IDENT})\((?P<a>{IDENT}),(?P<b>{IDENT}),(?P<c>{IDENT})\)\{{'
         rf'if\((?P=b)=(?P<wm>{IDENT})\.get\((?P=b)\)\)'
         rf'if\((?P=c)=\((?P=c)=(?P<lookup>{IDENT})\((?P=b),(?P=c)\)\)\?'
-        rf'(?P=b)\.groupsByKey\.get\((?P=c)\.groupKey\)\?\.labels\.get\((?P=a)\):void 0\)return (?P=c);'
+        rf'(?P=b)\.groupsByKey\.get\((?P=c)\.groupKey\)\?\.labels\.get\((?P=a)\):void 0\)return (?P<ret>(?:{IDENT}\((?P=c)\)\?\?)?(?P=c));'
         rf'return(?P<tail>\(Object\.hasOwn\({IDENT},(?P=a)\)\?{IDENT}\[(?P=a)\]:void 0\)\?\?(?P=a)| {IDENT}\((?P=a)\)\?\?(?P=a))\}}',
         lambda m: (
             f'function {m["fn"]}({m["a"]},{m["b"]},{m["c"]}){{'
             f'if({m["b"]}={m["wm"]}.get({m["b"]}))'
             f'if({m["c"]}=({m["c"]}={m["lookup"]}({m["b"]},{m["c"]}))?'
             f'{m["b"]}.groupsByKey.get({m["c"]}.groupKey)?.labels.get({m["a"]}):void 0)'
-            f'return agyLabNormalizeTooltipEffort({m["c"]});'
+            f'return agyLabNormalizeTooltipEffort({m["ret"]});'
             f'return agyLabNormalizeTooltipEffort({m["tail"].strip()})}}'
         ),
         "thinking effort label formatter",
