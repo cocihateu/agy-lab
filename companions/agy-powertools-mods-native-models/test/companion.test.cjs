@@ -55,7 +55,7 @@ test('responses/chat discovery syncs service contextTokens automatically, replac
  const magpieSource=store.saveSource({baseUrl});
  store.saveDiscoveredModels({sourceId:magpieSource.id,models:[{id:'auto/no-ctx',contextTokens:500000}]});
  const api=createApi({store});
- assert.equal((await api('GET','/api/status')).version,'0.3.2');
+ assert.equal((await api('GET','/api/status')).version,'0.3.3');
  const discovered=await api('POST','/api/discover',{sourceId:magpieSource.id});
  assert.equal(discovered.syncedModels,1);
  assert.equal(discovered.restartRequired,true);
@@ -992,4 +992,79 @@ test('v1.3.13 engine sync: history attachments, Hy4 icons, cumulative Gemini usa
  const badReq={contents:[{role:'user',parts:[{text:'hi'}]}],tools:[{functionDeclarations:[{name:''}]}]};
  assert.deepEqual(stability.apply('conn-bad',badReq,{sessionId:'s-bad',describeUnavailable:true}),{request:badReq});
  assert.equal(stability.sessions.size,0);
+});
+
+test('1.4.1 engine sync: Gemini adaptive thinking on Anthropic wire, Chat reasoning replay, DeepSeek recovery, planning restriction, and warm prefix stability',async()=>{
+ const {requestFor:anthropicRequestFor}=require('../lib/engine/anthropic.cjs');
+ const {chatReasoningSignatureFor,chatReasoningSignatureFrom,messagesFor}=require('../lib/engine/provider-wire.cjs');
+ const {createDeepSeekToolHistory}=require('../lib/engine/deepseek-tool-history.cjs');
+ const {isPlanningTurn,restrictPlanningTools,screenReply}=require('../lib/engine/unoffered-tools.cjs');
+ const {PromptStability}=require('../lib/engine/prompt-stability.cjs');
+ const {iconDetailsFor,PROVIDER_ICONS}=require('../lib/engine/native-model-icons.cjs');
+
+ // 1. Local fix: Gemini models over Anthropic wire emit adaptive thinking + effort and omit temperature/top_p
+ for(const model of ['gemini-3.1-pro','google/gemini-2.5-pro']){
+  const payload=anthropicRequestFor(
+   {model,baseUrl:'https://relay.example/v1'},
+   {contents:[{role:'user',parts:[{text:'think'}]}],generationConfig:{temperature:0.4,topP:0.9}},
+   'high',
+  );
+  assert.deepEqual(payload.thinking,{type:'adaptive'});
+  assert.deepEqual(payload.output_config,{effort:'high'});
+  assert.equal(Object.hasOwn(payload,'temperature'),false);
+  assert.equal(Object.hasOwn(payload,'top_p'),false);
+ }
+
+ // 2. Muse models map to Meta icon
+ assert.equal(iconDetailsFor({model:'muse-spark-1'}),PROVIDER_ICONS.meta);
+
+ // 3. Chat Completions reasoning_content round-trip replay across tool continuations
+ const sig=chatReasoningSignatureFor('step-by-step reasoning');
+ assert.equal(chatReasoningSignatureFrom(sig),'step-by-step reasoning');
+ const chatMessages=messagesFor({contents:[
+  {role:'user',parts:[{text:'check'}]},
+  {role:'model',parts:[{functionCall:{id:'c1',name:'read_file',args:{path:'a'}},thoughtSignature:sig}]},
+  {role:'user',parts:[{functionResponse:{id:'c1',name:'read_file',response:{ok:true}}}]},
+ ]});
+ assert.equal(chatMessages.find(m=>m.role==='assistant').reasoning_content,'step-by-step reasoning');
+
+ // 4. DeepSeek foreign tool-result continuation recovery
+ const deepSeekHistory=createDeepSeekToolHistory();
+ const reqForeign={contents:[
+  {role:'user',parts:[{text:'start'}]},
+  {role:'model',parts:[{functionCall:{id:'planner-1',name:'read_file',args:{path:'x'}}}]},
+  {role:'user',parts:[{functionResponse:{id:'planner-1',name:'read_file',response:{data:'ok'}}}]},
+ ]};
+ const ds=deepSeekHistory({id:'ds',model:'deepseek-reasoner',baseUrl:'https://api.deepseek.com/v1'},reqForeign,'high',['s1','c1','sess1','high']);
+ assert.equal(ds.request.contents.length,reqForeign.contents.length+1,'foreign tool result adds continuation user message');
+ const recovered=ds.recover(reqForeign,new Error('reasoning_content must be passed back'),400);
+ assert.ok(recovered&&recovered.contents.length===reqForeign.contents.length+1);
+
+ // 5. Planning-turn tool restriction preserves declarations and rejects workspace writes
+ const planPrompt='This conversation runs in two phases, on two models, and each phase is a turn. This turn is a planning turn: you are the planning model (the strongest and most expensive one), and plan mode is on.';
+ const planReq={
+  systemInstruction:{parts:[{text:planPrompt}]},
+  contents:[{role:'user',parts:[{text:'plan'}]}],
+  tools:[{functionDeclarations:[{name:'read_file'},{name:'edit_file'},{name:'exit_plan_mode'}]}],
+ };
+ const hostTools=new Set(['read_file','edit_file','exit_plan_mode']);
+ assert.equal(isPlanningTurn(planReq,hostTools),true);
+ const restricted=restrictPlanningTools(planReq,hostTools);
+ assert.deepEqual(restricted.toolConfig.functionCallingConfig.allowedFunctionNames,['read_file','exit_plan_mode']);
+ assert.equal(restricted.tools,planReq.tools,'cached declarations stay unchanged');
+ const reply=screenReply(new Set(['read_file','exit_plan_mode']),{mayCorrect:true,planning:true});
+ assert.equal(reply.screen({candidates:[{content:{parts:[{functionCall:{id:'w1',name:'edit_file',args:{}}}]}}]}),undefined);
+ assert.match(reply.continued(restricted).contents.at(-1).parts[0].functionResponse.response.error,/read-only/);
+
+ // 6. Warm invoke_subagent Model enum order preserved across reorder
+ const stability=new PromptStability();
+ const makeSubagentReq=(models)=>({
+  systemInstruction:{parts:[{text:'sys'}]},
+  contents:[{role:'user',parts:[{text:'go'}]}],
+  tools:[{functionDeclarations:[{name:'invoke_subagent',parameters:{type:'object',properties:{Model:{type:'string',enum:models}}}}]}],
+ });
+ const first=stability.apply('conn-sub',makeSubagentReq(['a','b','c']),{sessionId:'sess-sub',describeUnavailable:true});
+ const second=stability.apply('conn-sub',makeSubagentReq(['c','a','b']),{sessionId:'sess-sub',describeUnavailable:true});
+ assert.deepEqual(first.request.tools[0].functionDeclarations[0].parameters.properties.Model.enum,['a','b','c']);
+ assert.deepEqual(second.request.tools[0].functionDeclarations[0].parameters.properties.Model.enum,['a','b','c']);
 });

@@ -1,6 +1,8 @@
 // Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
 'use strict';
 
+const { wireBody } = require('./wire-cache-observer.cjs');
+
 const {
   normalizeBaseUrl, messagesFor, clientHeaders, generationSession, toolCallSignature,
   toolResultRecord, isUnpairedToolHistory, parseDataImageUrl, isPlainObject, requestProviderStream,
@@ -260,7 +262,7 @@ function requestFor(connection, request, reasoningEffort, cache = {}) {
 }
 
 async function generateGemini({
-  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase,
+  connection, request, signal, wire, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase,
   reasoningEffort, cache, canRetryStream, streamRetries, streamRetryDelay,
 }) {
   const url = `${geminiBaseUrl(connection?.baseUrl)}/models/${geminiModelPath(connection.model)}:streamGenerateContent?alt=sse`;
@@ -272,7 +274,7 @@ async function generateGemini({
   };
   if (connection.apiKey) headers['x-goog-api-key'] = connection.apiKey;
   return requestProviderStream(url, {
-    method: 'POST', headers, body: JSON.stringify(payload), signal, redirect: 'error',
+    method: 'POST', headers, body: wireBody(payload, headers, wire), signal, redirect: 'error',
   }, {
     apiKey: connection.apiKey, onPost, onTransportFailure, onResponseHeaders,
     onChunk, canRetryStream, streamRetries, streamRetryDelay,

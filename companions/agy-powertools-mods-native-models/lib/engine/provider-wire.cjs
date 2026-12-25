@@ -193,12 +193,37 @@ function parseDataImageUrl(url) {
   return { mimeType: mime, data: match[2] };
 }
 
+const CHAT_REASONING_SIGNATURE_PREFIX = 'agy-chat-reasoning-v1:';
 const toolSignatures = new WeakMap();
 const toolResults = new WeakMap();
 const unpairedToolNotes = new WeakSet();
 
+function chatReasoningSignatureFor(reasoning) {
+  if (typeof reasoning !== 'string' || !reasoning) return undefined;
+  return Buffer.from(CHAT_REASONING_SIGNATURE_PREFIX + reasoning, 'utf8').toString('base64');
+}
+
+function chatReasoningSignatureFrom(signature) {
+  if (typeof signature !== 'string' || !signature) return undefined;
+  try {
+    const decoded = Buffer.from(signature, 'base64').toString('utf8');
+    if (!decoded.startsWith(CHAT_REASONING_SIGNATURE_PREFIX)) return undefined;
+    return decoded.slice(CHAT_REASONING_SIGNATURE_PREFIX.length) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function toolCallSignature(call) {
   return toolSignatures.get(call);
+}
+
+function chatReasoningForCalls(calls = []) {
+  for (const call of calls) {
+    const reasoning = chatReasoningSignatureFrom(toolSignatures.get(call));
+    if (reasoning) return reasoning;
+  }
+  return undefined;
 }
 
 function toolResultRecord(message) {
@@ -280,6 +305,10 @@ function messagesFor(request, historyUpdates = [], updateRole = 'user', options 
     if (pendingAssistant) {
       if (paired.size) pendingAssistant.tool_calls = pendingCalls.filter(call => paired.has(call)).map(call => call.wireCall);
       if (incomplete) delete pendingAssistant.reasoning_content;
+      else if (paired.size && !ignorePlainThoughts && !pendingAssistant.reasoning_content) {
+        const restored = chatReasoningForCalls(pendingAssistant.tool_calls);
+        if (restored) pendingAssistant.reasoning_content = restored;
+      }
       if (pendingAssistant.content || pendingAssistant.reasoning_content || paired.size) messages.push(pendingAssistant);
     }
     for (const [index, completed] of pendingResults.entries()) {
@@ -662,4 +691,5 @@ module.exports = {
   modelThoughtKind, plainSystemInstructionText, systemInstructionText,
   isPlainObject, baseMimeType, isTextInlineMime, classifyInlineAttachment, textAttachment, parseDataImageUrl,
   latestToolBatchUnpaired, toolCallSignature, toolResultRecord, isUnpairedToolHistory,
+  chatReasoningSignatureFor, chatReasoningSignatureFrom,
 };

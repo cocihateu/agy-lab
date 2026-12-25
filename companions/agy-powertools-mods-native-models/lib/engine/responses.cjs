@@ -1,6 +1,8 @@
 // Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
 'use strict';
 
+const { wireBody } = require('./wire-cache-observer.cjs');
+
 const { isDeepStrictEqual } = require('node:util');
 const { normalizeBaseUrl, messagesFor, toolsFor, requestProviderStream, clientHeaders, generationSession,
   latestToolBatchUnpaired, toolCallSignature, isUnpairedToolHistory, isOpencodeUrl,
@@ -247,7 +249,7 @@ function requestFor(connection, request, effort, cache = {}) {
 }
 
 async function generateResponses({
-  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, cache,
+  connection, request, signal, wire, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, cache,
   canRetryStream, streamRetries, streamRetryDelay,
 }) {
   const openai = !isCompatible(connection);
@@ -264,7 +266,7 @@ async function generateResponses({
   async function attempt(bodyPayload, handleChunk) {
     lastStatus = 0;
     return await requestProviderStream(url, {
-      method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
+      method: 'POST', headers, body: wireBody(bodyPayload, headers, wire), signal, redirect: 'error',
     }, {
       apiKey: connection.apiKey, avoidReplay: true, onPost, onTransportFailure,
       onResponseHeaders: (resHeaders, status) => { lastStatus = status; onResponseHeaders?.(resHeaders, status); },
@@ -272,7 +274,7 @@ async function generateResponses({
     }, (response, emitChunk, providerIdle) => {
       lastStatus = response.status;
       return readResponses(response, emitChunk, {
-        openai, apiKey: connection.apiKey, signal, onUsage, onPhase, fallbackModel: connection.model, providerIdle,
+        openai, apiKey: connection.apiKey, signal, onUsage, onPhase, fallbackModel: connection.model, providerIdle, wire,
         callableTools: bodyPayload.tool_choice === 'none' ? undefined : bodyPayload.tool_choice?.tools ?? bodyPayload.tools,
       });
     });

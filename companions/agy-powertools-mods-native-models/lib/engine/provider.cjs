@@ -2,12 +2,14 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { wireBody } = require('./wire-cache-observer.cjs');
 const { usesResponses, usesAnthropic, usesGemini, isOfficialOpenAI, isClaudeModel } = require('./reasoning.cjs');
 
 const {
   normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, responseMetadataTracker,
   requestProviderStream, clientHeaders, generationSession, isOpenRouterUrl,
   isUnsupportedForcedToolChoiceError, withoutForcedToolChoice,
+  chatReasoningSignatureFor,
 } = require('./provider-wire.cjs');
 const { emptyModelOutputError, isTransientStreamProviderError, withProviderDetails } = require('./model-provider-error.cjs');
 const { isTransientStreamError } = require('./provider-transport.cjs');
@@ -152,8 +154,8 @@ function finishReasonFor(reason) {
   throw new Error(`Unsupported model finish reason: ${reason}`);
 }
 
-function toolParts(calls) {
-  return [...calls.entries()].sort(([left], [right]) => left - right).map(([, call]) => {
+function toolParts(calls, reasoning) {
+  const parts = [...calls.entries()].sort(([left], [right]) => left - right).map(([, call]) => {
     if (!call.name) throw new Error('The model returned a tool call without a name');
     let args;
     try {
@@ -169,11 +171,14 @@ function toolParts(calls) {
     if (sig) part.thoughtSignature = sig;
     return part;
   });
+  const signature = parts.length ? chatReasoningSignatureFor(reasoning) : undefined;
+  if (signature && !parts[0].thoughtSignature) parts[0].thoughtSignature = signature;
+  return parts;
 }
 
 async function generate(options) {
   const {
-    connection, request, signal, onChunk, onPost, onTransportFailure, onUsage, onPhase, reasoningEffort, cache,
+    connection, request, signal, wire, onChunk, onPost, onTransportFailure, onUsage, onPhase, reasoningEffort, cache,
     canRetryStream, streamRetries, streamRetryDelay,
   } = options;
   if (usesAnthropic(connection)) {
@@ -198,7 +203,7 @@ async function generate(options) {
   async function attempt(bodyPayload, handleChunk) {
     lastStatus = 0;
     return requestProviderStream(url, {
-      method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
+      method: 'POST', headers, body: wireBody(bodyPayload, headers, wire), signal, redirect: 'error',
     }, {
       apiKey: connection.apiKey, onPost, onTransportFailure, onChunk: handleChunk,
       onResponseHeaders: (resHeaders, status) => { lastStatus = status; options.onResponseHeaders?.(resHeaders, status); },
@@ -237,6 +242,7 @@ function completeTrailer({ data }) {
 async function readCompletions(response, onChunk, { onUsage, apiKey, onPhase, fallbackModel, signal, providerIdle }) {
   const calls = new Map();
   const observeUsage = usageTracker(onUsage);
+  let reasoningText = '';
   const meta = responseMetadataTracker(fallbackModel);
   const emit = chunk => onChunk(meta.attach(chunk));
   let finished = false;
@@ -275,6 +281,7 @@ async function readCompletions(response, onChunk, { onUsage, apiKey, onPhase, fa
     if (usage?.advanced || choice?.finish_reason || texts.length || hasReasoning) providerIdle.progress();
     if (choice) {
       if (hasReasoning) {
+        reasoningText += reasoning;
         onPhase?.({ phase: 'thinking' });
         await emit(responseChunk([{ text: reasoning, thought: true }]));
       }
@@ -312,7 +319,7 @@ async function readCompletions(response, onChunk, { onUsage, apiKey, onPhase, fa
           throw new Error('The model reported tool calls without returning any');
         }
         const finishReason = finishReasonFor(choice.finish_reason);
-        const parts = finishReason === 'STOP' ? toolParts(calls) : [];
+        const parts = finishReason === 'STOP' ? toolParts(calls, reasoningText) : [];
         emptyStop = finishReason === 'STOP' && !hasText && !parts.length;
         if (!emptyStop) await emit(responseChunk(parts, finishReason));
         finished = true;

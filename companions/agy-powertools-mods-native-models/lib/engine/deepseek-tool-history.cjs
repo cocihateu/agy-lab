@@ -1,0 +1,86 @@
+// Derived from agy-lab; MIT, Copyright (c) 2026 Fanch-hui. See THIRD_PARTY_NOTICES.md.
+'use strict';
+
+const { usesResponses, usesAnthropic, usesGemini } = require('./reasoning.cjs');
+const { digest } = require('./prefix-shape.cjs');
+const { chatReasoningSignatureFrom } = require('./provider-wire.cjs');
+const { matchToolResults } = require('./tool-history.cjs');
+
+const CONTINUE = '请根据以上工具结果继续完成任务。';
+const MAX_CALLS = 4096;
+
+function trailingResults(contents) {
+  const results = [];
+  const list = contents || [];
+  let callIndex = list.length - 1;
+  for (; callIndex >= 0; callIndex--) {
+    const parts = list[callIndex]?.parts;
+    if (!parts?.length || !parts.every(part => part.functionResponse)) break;
+    for (const part of parts) results.push(part.functionResponse);
+  }
+  return { results, callIndex };
+}
+
+function signedOwnBatch(contents, callIndex, results) {
+  if (!results.length || callIndex < 0) return false;
+  const assistant = contents[callIndex];
+  const parts = assistant?.parts;
+  if (assistant?.role !== 'model' || !Array.isArray(parts) || parts.some(part => part.functionResponse)) return false;
+  const callParts = parts.filter(part => part.functionCall);
+  if (!callParts.length || !callParts.some(part => chatReasoningSignatureFrom(part.thoughtSignature))) return false;
+  if (results.length !== callParts.length) return false;
+  const calls = callParts.map(part => ({ hostId: part.functionCall.id, name: part.functionCall.name }));
+  const matches = matchToolResults(calls, results);
+  return matches.every(Boolean) && new Set(matches).size === calls.length;
+}
+
+function continueFromResults(request) {
+  const turn = { role: 'user', parts: [{ text: CONTINUE }] };
+  return { ...request, contents: [...request.contents, turn] };
+}
+
+function missingReasoning(error, status) {
+  const message = error?.message || '';
+  if (status !== 400) return false;
+  return /\breasoning_(?:content|text)\b/i.test(message) &&
+    /must be passed back|\bmissing\b|\bis required\b|must be provided|must be returned/i.test(message);
+}
+
+// An executor can inherit a planner's results, but its gateway cannot resume the
+// planner's private thinking state. Keep only bounded, scoped fingerprints.
+function createDeepSeekToolHistory() {
+  const issued = new Map();
+  return (connection, request, effort, scope) => {
+    if (effort === 'none' || !/(?:^|[/:.])deepseek(?:[-_.:]|v?\d|$)/i.test(connection.model) ||
+        usesResponses(connection, request, effort) || usesAnthropic(connection) || usesGemini(connection)) return;
+    const key = call => digest(scope, call.id);
+    const { results, callIndex } = trailingResults(request.contents);
+    const foreign = results.length > 0 && !signedOwnBatch(request.contents, callIndex, results) &&
+      results.some(result => {
+        if (!result.id) return true;
+        const nameHash = issued.get(key(result));
+        return !nameHash || (result.name && nameHash !== digest(result.name));
+      });
+    return {
+      request: foreign ? continueFromResults(request) : request,
+      remember(chunk) {
+        for (const candidate of chunk.candidates || []) {
+          for (const { functionCall } of candidate.content?.parts || []) {
+            if (!functionCall?.id) continue;
+            const fingerprint = key(functionCall);
+            issued.delete(fingerprint);
+            issued.set(fingerprint, digest(functionCall.name));
+            if (issued.size > MAX_CALLS) issued.delete(issued.keys().next().value);
+          }
+        }
+      },
+      recover(current, error, status) {
+        // Only the unchanged first continuation can lose previously known state.
+        if (current !== request || !results.length || !missingReasoning(error, status)) return;
+        return continueFromResults(request);
+      },
+    };
+  };
+}
+
+module.exports = { createDeepSeekToolHistory };

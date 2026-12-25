@@ -8,12 +8,14 @@ const { createHash } = require('node:crypto');
 const { once } = require('node:events');
 const { performance } = require('node:perf_hooks');
 const { MODEL_PREFIX, injectCatalogue, resolveVariant } = require('./native-models.cjs');
+const { createWireCacheObserver } = require('./wire-cache-observer.cjs');
 const { prefixShape, digest } = require('./prefix-shape.cjs');
 const { usesResponses, usesAnthropic, usesGemini, isOfficialOpenAI } = require('./reasoning.cjs');
-const { screenReply } = require('./unoffered-tools.cjs');
+const { screenReply, isPlanningTurn, restrictPlanningTools } = require('./unoffered-tools.cjs');
 const { modelFailureMessage } = require('./model-provider-error.cjs');
 const { cacheSample } = require('./provider-usage.cjs');
 const { normalizeBaseUrl } = require('./provider-wire.cjs');
+const { createDeepSeekToolHistory } = require('./deepseek-tool-history.cjs');
 const { adaptHistoryAttachments } = require('./history-attachments.cjs');
 
 const MAX_HOST_STREAM_RETRIES = 2;
@@ -74,14 +76,14 @@ function addReportedUsage(result, usage) {
   }
 }
 
-async function generateWithOfferedTools(generate, options, createReply, forward, result) {
+async function generateWithOfferedTools(generate, options, createReply, forward, result, history) {
   // Each correction replays the conversation and can consume subscription quota.
   const maxGenerations = 3;
-  let request = options.request;
+  let request = history?.request ?? options.request;
   for (;;) {
     options.signal.throwIfAborted();
     let reply = createReply();
-    let usage, cacheWriteTokens;
+    let usage, cacheWriteTokens, status;
     const flushAttemptUsage = () => {
       addReportedUsage(result, usage);
       if (Number.isFinite(cacheWriteTokens)) {
@@ -97,21 +99,36 @@ async function generateWithOfferedTools(generate, options, createReply, forward,
         ...options, request,
         canRetryStream: () => !reply.blocked && (baseCanRetry ? baseCanRetry() : true),
         onPost: () => {
+          status = undefined;
           flushAttemptUsage();
           result.postAttempts++;
+          options.wire?.post();
           // A failed attempt may have held an unoffered tool call without forwarding it.
           if (reply.rejected.length || reply.dropped) reply = createReply();
+        },
+        onTransportFailure: info => {
+          if (info?.stage === 'http_response') status = info.httpStatus;
+          options.onTransportFailure?.(info);
         },
         onUsage: (report, written) => {
           usage = report;
           cacheWriteTokens = written;
         },
         onChunk: async chunk => {
+          options.wire?.chunk(chunk);
           const screened = reply.screen(chunk);
-          if (screened) await forward(screened);
+          if (!screened) return;
+          await forward(screened);
+          history?.remember(screened);
         },
       });
       if (outcome?.serviceTier) result.serviceTier = outcome.serviceTier;
+    } catch (error) {
+      const recovery = history?.recover(request, error, status ?? error?.httpStatus ?? error?.status);
+      const canRetry = baseCanRetry ? baseCanRetry() : true;
+      if (!recovery || !canRetry || options.signal.aborted) throw error;
+      request = recovery;
+      continue;
     } finally {
       // Stream usage is cumulative within a POST; count its last report once.
       flushAttemptUsage();
@@ -160,7 +177,9 @@ function createNativeRoute({
   listConnections, getConnection, generate, slotTable, signatures, stability,
   onCatalogueSkipped, includeOrchestratorExec = false,
 }) {
+  const observeWire = createWireCacheObserver();
   const hostStreamRetries = new Map();
+  const deepSeekHistory = createDeepSeekToolHistory();
 
   function allowHostStreamRetry(fingerprint) {
     const now = performance.now();
@@ -201,7 +220,10 @@ function createNativeRoute({
       return;
     }
     const provider = connection.label || connection.model;
-    const original = structuredClone(envelope.request || {});
+    const hostRequest = structuredClone(envelope.request || {});
+    const hostTools = callableToolNames(hostRequest);
+    const planning = isPlanningTurn(hostRequest, hostTools);
+    const original = planning ? restrictPlanningTools(hostRequest, hostTools) : hostRequest;
     const sessionId = geminiRest ? cacheSessionId : original.sessionId;
     // CLI and desktop expose different tool sets even when they use the same connection.
     // Hidden Orchestrator executor companions also get their own stability/cache scope.
@@ -242,9 +264,10 @@ function createNativeRoute({
       generations: 0, postAttempts: 0, usageReports: 0,
       cacheUsage: { promptTokens: 0, cachedTokens: 0 },
     };
-    const allowed = offered ?? callableToolNames(original);
+    const allowed = offered ?? (planning ? callableToolNames(original) : hostTools);
     const phaseTools = {};
-    const createReply = () => screenReply(allowed, { mayCorrect: Boolean(offered), phaseTools });
+    const createReply = () => screenReply(allowed, { mayCorrect: Boolean(offered), phaseTools, planning });
+    const wire = observeWire(result, sessionId ? digest(stabilityId, sessionId, connection.model) : undefined);
     async function forward(chunk) {
       for (const candidate of chunk.candidates || []) {
         const parts = candidate.content?.parts || [];
@@ -266,8 +289,10 @@ function createNativeRoute({
     try {
       await generateWithOfferedTools(generate, {
         connection, request, reasoningEffort: variant.effort, serviceTier: variant.serviceTier,
-        signal: controller.signal, cache, canRetryStream: () => !response.headersSent,
-      }, createReply, forward, result);
+        signal: controller.signal, cache, wire, canRetryStream: () => !response.headersSent,
+        onResponseHeaders: headers => { wire.headers(headers); },
+      }, createReply, forward, result, deepSeekHistory(connection, request, variant.effort,
+        [stabilityId, cacheScope, sessionId || original.sessionId, variant.effort]));
       response.end();
       if (hostStreamRetries.size) hostStreamRetries.delete(retryFingerprint());
     } catch (error) {

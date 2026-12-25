@@ -11,6 +11,11 @@ const SPLIT_INPUT_FIELDS = [
   ['input', 'input_tokens'], ['read', 'cache_read_input_tokens'], ['write', 'cache_creation_input_tokens'],
 ];
 
+function cacheReadFields(usage) {
+  return [usage.input_tokens_details?.cached_tokens, usage.prompt_tokens_details?.cached_tokens,
+    usage.prompt_cache_hit_tokens, usage.cache_read_input_tokens].filter(value => value != null);
+}
+
 function usageTracker(onUsage) {
   const latest = {};
   const peaks = {};
@@ -37,9 +42,7 @@ function usageTracker(onUsage) {
       promptTokenCount,
       outputTokenCount: usage.output_tokens ?? usage.completion_tokens,
       totalTokenCount: usage.total_tokens,
-      cachedContentTokenCount: usage.input_tokens_details?.cached_tokens ??
-        usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ??
-        usage.cache_read_input_tokens,
+      cachedContentTokenCount: cacheReadFields(usage)[0],
       thoughtsTokenCount: usage.output_tokens_details?.reasoning_tokens ??
         usage.completion_tokens_details?.reasoning_tokens ?? usage.output_tokens_details?.thinking_tokens,
       cacheWriteTokens: usage.input_tokens_details?.cache_write_tokens ??
@@ -73,4 +76,4 @@ function cacheSample(usage) {
   return { promptTokens: usage.promptTokenCount, cachedTokens: usage.cachedContentTokenCount };
 }
 
-module.exports = { usageTracker, cacheSample };
+module.exports = { usageTracker, cacheSample, cacheReadFields };

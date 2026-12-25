@@ -1,11 +1,12 @@
 {
   "repository": "https://github.com/cocihateu/agy-lab",
-  "revision": "b55f28053801e5a22748b1b3dee0ef9a6d12e7c7",
-  "version": "1.3.13",
+  "revision": "4635c5ffdfcc0b8d2a118a1ba121167b8f58f85a",
+  "version": "1.4.1",
   "modules": [
     "anthropic",
     "canonical-json",
     "chat-probe",
+    "deepseek-tool-history",
     "desktop-signatures",
     "error-report",
     "execution-context",
@@ -37,6 +38,7 @@
     "responses-output",
     "tool-history",
     "tool-probe",
-    "unoffered-tools"
+    "unoffered-tools",
+    "wire-cache-observer"
   ]
 }

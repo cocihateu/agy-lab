@@ -2,6 +2,7 @@
 'use strict';
 
 const { createHash, randomUUID } = require('node:crypto');
+const { wireBody } = require('./wire-cache-observer.cjs');
 const {
   normalizeBaseUrl,
   toolsFor,
@@ -378,6 +379,9 @@ function requestFor(connection, request, reasoningEffort, cache = {}) {
           budget_tokens: Math.max(1024, Math.min(budget, payload.max_tokens - 1024)),
         };
       }
+    } else if (isGeminiModel(connection.model)) {
+      payload.thinking = { type: 'adaptive' };
+      payload.output_config = { effort: reasoningEffort };
     } else {
       payload.output_config = { effort: reasoningEffort };
     }
@@ -667,7 +671,7 @@ async function readAnthropic(response, onChunk, optionsOrUsage, legacyApiKey) {
 }
 
 async function generateAnthropic({
-  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, cache,
+  connection, request, signal, wire, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, cache,
   canRetryStream, streamRetries, streamRetryDelay,
 }) {
   const url = anthropicUrl(connection?.baseUrl);
@@ -689,7 +693,7 @@ async function generateAnthropic({
   async function attempt(bodyPayload, handleChunk) {
     lastStatus = 0;
     return requestProviderStream(url, {
-      method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
+      method: 'POST', headers, body: wireBody(bodyPayload, headers, wire), signal, redirect: 'error',
     }, {
       apiKey: connection.apiKey, onPost, onTransportFailure, onChunk: handleChunk,
       onResponseHeaders: (resHeaders, status) => { lastStatus = status; onResponseHeaders?.(resHeaders, status); },
