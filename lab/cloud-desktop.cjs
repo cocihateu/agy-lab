@@ -4,6 +4,7 @@
 const path = require('node:path');
 const { startCloudProxy } = require('./cloud-proxy.cjs');
 const { disableAicodeRouting } = require('./orchestrator-roles.cjs');
+const { applySubagentPolicyToExperiments, extractCatalogueModels, readSubagentPolicy } = require('./subagent-models.cjs');
 const { createExternalActivityTracker } = require('./external-activity.cjs');
 
 const externalActivity = createExternalActivityTracker();
@@ -12,6 +13,7 @@ globalThis.__agyLabExternalActivity = externalActivity;
 let shared;
 let activeProxy;
 let gemini;
+let cachedCatalogue = null;
 let skippedByConnection = new Map();
 const { getBridge } = require('./companion-bridge.cjs');
 
@@ -54,7 +56,22 @@ function nativeRoute() {
   gemini = require('./desktop-gemini.cjs').desktopGemini({
     route, slotTable, listConnections: connections.listConnections, appDataDir: path.join(data, 'gemini', 'agy-lab'),
   });
-  return { ...route, rewriteExperiments: disableAicodeRouting, gemini };
+  return {
+    ...route,
+    rewriteCatalogue(catalogue) {
+      const rewritten = route.rewriteCatalogue(catalogue);
+      cachedCatalogue = rewritten;
+      return rewritten;
+    },
+    rewriteExperiments: document =>
+      applySubagentPolicyToExperiments(disableAicodeRouting(document), readSubagentPolicy(data)),
+    gemini,
+  };
+}
+
+function availableSubagentModels() {
+  const connections = require('./connections.cjs');
+  return extractCatalogueModels(cachedCatalogue, connections.listConnections());
 }
 
 function geminiModels(planners) {
@@ -117,4 +134,4 @@ function closeProxyOnQuit(app) {
   });
 }
 
-module.exports = { geminiModels, geminiEnvironment, sharedProxy, cloudEndpoint, inventoryPath, skippedModelLevels, closeProxyOnQuit, resetIdleSockets };
+module.exports = { availableSubagentModels, geminiModels, geminiEnvironment, sharedProxy, cloudEndpoint, inventoryPath, skippedModelLevels, closeProxyOnQuit, resetIdleSockets };

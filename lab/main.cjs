@@ -10,7 +10,6 @@ const menuActions = require('./menu-actions.cjs');
 const { storageWarning } = require('./linux-storage-warning.cjs');
 const proxy = require('./proxy-desktop.cjs').initProxy(app, session);
 const mcpImport = require('./mcp-import.cjs');
-require('./zh.cjs').enableChinese(app, session);
 const powertoolsEnabled = Boolean(require('./powertools.cjs').enablePowertools(app, session, ipcMain));
 const labShell = require('./lab-shell.cjs').createLabShell({
   app,
@@ -46,6 +45,7 @@ const { probeChat } = require('./chat-probe.cjs');
 const { subscriptionSpeed, supportsSpeed } = require('./subscription-speed.cjs');
 const { probeTools } = require('./tool-probe.cjs');
 const { inventoryPath, skippedModelLevels, closeProxyOnQuit, resetIdleSockets } = require('./cloud-desktop.cjs');
+const { readSubagentPolicy, writeSubagentPolicy } = require('./subagent-models.cjs');
 const { resetIdleProxySockets } = require('./proxy-transport.cjs');
 closeProxyOnQuit(app);
 const showErrorExport = require('./error-export.cjs').installErrorExport();
@@ -273,6 +273,19 @@ register('set-image-support', connections.setImageSupport);
 register('set-subscription-speed', connections.setSubscriptionSpeed);
 register('history-mode', () => ({ mode: history.readMode(app.getPath('userData')), active: history.activeMode() }));
 register('set-history-mode', mode => history.writeMode(app.getPath('userData'), mode));
+function subagentModelsSnapshot(userData) {
+  return {
+    policy: readSubagentPolicy(userData),
+    availableModels: require('./cloud-desktop.cjs').availableSubagentModels(),
+  };
+}
+register('subagent-models', () => subagentModelsSnapshot(app.getPath('userData')));
+register('set-subagent-models', input => {
+  const userData = app.getPath('userData');
+  const policy = writeSubagentPolicy(userData, input);
+  broadcastUiEvent('agy-lab:subagent-models-changed', policy);
+  return { policy, availableModels: require('./cloud-desktop.cjs').availableSubagentModels() };
+});
 async function saveProxy(input, { onlyRestartIfChanged = false } = {}) {
   const state = await proxy.saveProxySettings(input, { restart: !proxyRecovery, onlyRestartIfChanged });
   if (!proxyRecovery) return state;

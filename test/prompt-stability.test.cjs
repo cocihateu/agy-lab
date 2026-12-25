@@ -177,6 +177,26 @@ test('limits callable tools with allowed_tools and appends the update last', () 
   assert.equal(none.tools.length, 3);
 });
 
+test('subagent model order alone keeps the wire prefix, but membership and defaults stay current', () => {
+  for (const field of ['parameters', 'parametersJsonSchema']) {
+    const stability = new PromptStability();
+    function send(models, defaultModel = 'inherit') {
+      const Model = { type: 'string', enum: models, default: defaultModel };
+      const declaration = { name: 'invoke_subagent', [field]: { type: 'object', properties: { Model } } };
+      const request = agyRequest(BASE, [], { tools: [{ functionDeclarations: [declaration] }] });
+      const prepared = stability.apply('c1', request);
+      return requestFor({ model: 'gpt-test' }, prepared.request, 'high', prepared).tools;
+    }
+    const first = send(['inherit', 'flash', 'pro']);
+    const reordered = ['inherit', 'pro', 'flash'];
+    assert.deepEqual(send(reordered), first);
+    assert.deepEqual(reordered, ['inherit', 'pro', 'flash']);
+    const changed = send(['inherit', 'new', 'flash']);
+    assert.deepEqual(changed[0].parameters.properties.Model.enum, ['inherit', 'new', 'flash']);
+    assert.notDeepEqual(send(['inherit', 'flash', 'new'], 'flash'), changed);
+  }
+});
+
 test('freezes description-only tool tweaks mid-session while still applying parameter schema changes', () => {
   const stability = new PromptStability();
   const readV1 = { name: 'read_file', description: 'Read a file.', parameters: { type: 'OBJECT', properties: { path: { type: 'STRING' } } } };

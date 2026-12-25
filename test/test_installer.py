@@ -14,12 +14,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import bundled_resources
 import install
 import package_installer
-from bundled_resources import MANIFEST, SSH_SERVER, SSH_SERVER_ARM64, ZH_ROOT, bundled_server
+from bundled_resources import MANIFEST, SSH_SERVER, SSH_SERVER_ARM64, bundled_server
 from package_installer import resolve_bundles
 from test_platform_windows import minimal_pe
 
 
 class StandaloneInstallTest(unittest.TestCase):
+    def test_linux_discovers_renamed_executable_in_path_alongside_legacy_binary(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.platform", "linux"):
+            root = Path(directory)
+            for name, machine in (("antigravity", 62), ("antigravity-app", 183)):
+                source = root / name
+                (source / "resources/bin").mkdir(parents=True)
+                (source / "resources/app.asar").touch()
+                (source / name).touch(mode=0o755)
+                header = b"\x7fELF\x02\x01" + bytes(12) + struct.pack("<H", machine)
+                (source / "resources/bin/language_server").write_bytes(header)
+            search = os.pathsep.join(str(root / name) for name in ("antigravity", "antigravity-app"))
+            with patch.dict(os.environ, {"PATH": search}):
+                for arch, name in (("x64", "antigravity"), ("arm64", "antigravity-app")):
+                    with self.subTest(arch=arch), patch.object(install, "native_architecture", return_value=arch):
+                        self.assertEqual(install.find_source(None), (root / name).resolve())
+
     def test_linux_auto_discovery_checks_elf_arch_and_explicit_source_still_works(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -147,14 +163,14 @@ class BundledResourcesTest(unittest.TestCase):
              patch.dict(bundled_resources.LINUX_X64_SERVER_SHA256, digests, clear=True), \
              patch.dict(os.environ, {bundled_resources.LINUX_SERVER_ENV: ""}):
             with self.assertRaisesRegex(RuntimeError, "linux-server-2.37.0"):
-                resolve_bundles(zh_project=self.root)
+                resolve_bundles()
             current.parent.mkdir()
             current.write_bytes(old.read_bytes())
             with self.assertRaisesRegex(RuntimeError, "哈希"):
-                resolve_bundles(zh_project=self.root)
+                resolve_bundles()
             current.write_bytes(b"2.37.0")
-            self.assertEqual(resolve_bundles(zh_project=self.root)[0], current)
-            self.assertEqual(resolve_bundles(ssh_server=old, zh_project=self.root)[0], old)
+            self.assertEqual(resolve_bundles(), current)
+            self.assertEqual(resolve_bundles(ssh_server=old), old)
 
     def test_bundled_server_only_matches_the_manifest_version(self):
         server = self.root / SSH_SERVER
@@ -173,13 +189,10 @@ class BundledResourcesTest(unittest.TestCase):
         arm64 = self.root / "build/source/linux-server-2.39.0" / SSH_SERVER_ARM64.name
         arm64.parent.mkdir(parents=True)
         arm64.write_bytes(b"arm64")
-        zh = self.root / "zh"
-        for name in bundled_resources.ZH_SUBDIRS:
-            (zh / name).mkdir(parents=True)
         x64_hash = hashlib.sha256(x64.read_bytes()).hexdigest()
         arm64_hash = hashlib.sha256(arm64.read_bytes()).hexdigest()
         common = [
-            "package_installer.py", "--linux-server", str(x64), "--zh-project", str(zh), "--no-powertools",
+            "package_installer.py", "--linux-server", str(x64), "--no-powertools",
             "--output", str(self.root / "installer.zip"),
         ]
         with patch.dict(bundled_resources.LINUX_X64_SERVER_SHA256, {"2.38.0": x64_hash}, clear=True), \
@@ -201,24 +214,32 @@ class BundledResourcesTest(unittest.TestCase):
         with patch.object(bundled_resources, "PROJECT_ROOT", self.root):
             self.assertIsNone(bundled_server("2.36.0"))
 
-    def test_bundled_zh_requires_all_resource_directories(self):
-        zh = self.root / ZH_ROOT
-        for name in ("src", "runtime", "locales"):
-            (zh / name).mkdir(parents=True)
-        with patch.object(install, "PROJECT_ROOT", self.root):
-            self.assertEqual(install.bundled_zh(), zh)
-            (zh / "locales").rmdir()
-            self.assertIsNone(install.bundled_zh())
+    def test_ask_chinese_is_removed(self):
+        self.assertFalse(hasattr(install, "ask_chinese"))
+        self.assertFalse(hasattr(install, "bundled_zh"))
 
-    def test_ask_chinese_defaults_to_no_without_tty(self):
-        with patch.object(install.sys.stdin, "isatty", return_value=False):
-            self.assertFalse(install.ask_chinese())
-        with patch.object(install.sys.stdin, "isatty", return_value=True), \
-             patch("builtins.input", return_value="Y"):
-            self.assertTrue(install.ask_chinese())
-        with patch.object(install.sys.stdin, "isatty", return_value=True), \
-             patch("builtins.input", return_value=""):
-            self.assertFalse(install.ask_chinese())
+    def test_package_installer_appends_bundled_resources_with_deflate_compression(self):
+        import zipfile
+        server = self.root / "language_server-linux-x64"
+        server.write_bytes(b"A" * 4096)
+        digest = hashlib.sha256(server.read_bytes()).hexdigest()
+        out = self.root / "out.zip"
+        with patch.object(package_installer.subprocess, "run") as git_archive:
+            def write_base(cmd, **_kwargs):
+                staged = Path(cmd[cmd.index("-o") + 1])
+                with zipfile.ZipFile(staged, "w") as zf:
+                    zf.writestr("Antigravity-Lab-Installer/package.json", '{"version":"1.4.0"}')
+                    zf.writestr("Antigravity-Lab-Installer/scripts/powertools-required.json", "[]")
+
+            git_archive.side_effect = write_base
+            with patch.object(package_installer, "PROJECT_ROOT", self.root), \
+                 patch.dict(bundled_resources.LINUX_X64_SERVER_SHA256, {"2.42.0": digest}, clear=True):
+                from package_installer import package_installer as pack
+                pack(out, ssh_server=server, ssh=True)
+        with zipfile.ZipFile(out) as z:
+            info = z.getinfo("Antigravity-Lab-Installer/bundled/linux-server/language_server-linux-x64")
+            self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+            self.assertLess(info.compress_size, info.file_size)
 
 
 if __name__ == "__main__":

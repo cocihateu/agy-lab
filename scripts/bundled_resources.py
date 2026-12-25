@@ -1,4 +1,4 @@
-"""Locate the SSH server, Chinese UI, and Agy Powertools resources bundled inside the installer ZIP."""
+"""Locate the SSH server and Agy Powertools resources bundled inside the installer ZIP."""
 
 import hashlib
 import json
@@ -13,10 +13,8 @@ from bundle_linux_server import (
 BUNDLED_ROOT = Path("bundled")
 SSH_SERVER = BUNDLED_ROOT / "linux-server" / BUNDLED_SERVER_NAME
 SSH_SERVER_ARM64 = BUNDLED_ROOT / "linux-server" / BUNDLED_SERVER_ARM64_NAME
-ZH_ROOT = BUNDLED_ROOT / "zh"
 POWERTOOLS_ROOT = BUNDLED_ROOT / "powertools"
 MANIFEST = BUNDLED_ROOT / "manifest.json"
-ZH_SUBDIRS = ("src", "runtime", "locales")
 POWERTOOLS_REQUIREMENTS_PATH = Path(__file__).with_name("powertools-required.json")
 POWERTOOLS_REQUIRED = frozenset(json.loads(POWERTOOLS_REQUIREMENTS_PATH.read_text(encoding="utf-8")))
 # Reviewed WhiteBr1ck/agy-powertools release snapshots. Pin both the file names
@@ -38,10 +36,13 @@ POWERTOOLS_RELEASE_SHA256 = {
         "afff56a3e0f2edae61bed22560a4711860098d2abb0cba50cbbf9023edbf29a4",
         "6db318cb5fe797f24d72139d32a133c4ef06e84f46247b44847be51423c4349a",
     ),
+    "2.20.21": (
+        "90a42137a86a44c757005925ad79bfd874651946f762ede9ecf3ea479cf15b0e",
+        "a5936f0cce2124b41b5dfed4712fcb560d997bf17e028b19bcfb1f9b26e29325",
+    ),
 }
 LINUX_SERVER_ENV = "AGY_LAB_LINUX_SERVER"
 LINUX_SERVER_ARM64_ENV = "AGY_LAB_LINUX_SERVER_ARM64"
-ZH_PROJECT_ENV = "AGY_LAB_ZH_PROJECT"
 POWERTOOLS_PROJECT_ENV = "AGY_LAB_POWERTOOLS_PROJECT"
 
 
@@ -90,28 +91,6 @@ def ssh_server_version(path, arch="x64"):
         if checksum == expected:
             return version
     return None
-
-
-def find_zh_project():
-    override = os.environ.get(ZH_PROJECT_ENV)
-    candidates = [Path(override)] if override else [
-        PROJECT_ROOT.parent / "agy汉化补丁",
-        PROJECT_ROOT.parent / "antigravity-zh",
-        PROJECT_ROOT / "build" / "source" / "antigravity-zh",
-    ]
-    for candidate in candidates:
-        if all((candidate / name).is_dir() for name in ZH_SUBDIRS):
-            return candidate
-    return None
-
-
-def zh_files(project):
-    """Yield (source, archive path) for the files the Chinese runtime build needs."""
-    for name in ZH_SUBDIRS:
-        directory = project / name
-        for path in sorted(directory.rglob("*")):
-            if path.is_file():
-                yield path, ZH_ROOT / name / path.relative_to(directory)
 
 
 def has_powertools_files(project):

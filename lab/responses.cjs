@@ -1,5 +1,6 @@
 'use strict';
 
+const { wireBody } = require('./wire-cache-observer.cjs');
 const { isDeepStrictEqual } = require('node:util');
 const { normalizeBaseUrl, messagesFor, toolsFor, requestProviderStream, clientHeaders, generationSession,
   latestToolBatchUnpaired, toolCallSignature, isUnpairedToolHistory, isOpencodeUrl,
@@ -271,7 +272,7 @@ function subscriptionRequest(connection, input, effort, tools, cacheKey, service
 
 // Also returns subscription service-tier and cache-write metadata outside the Gemini stream.
 async function generateResponses({
-  connection, request, signal, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, serviceTier, cache,
+  connection, request, signal, wire, onChunk, onPost, onTransportFailure, onResponseHeaders, onUsage, onPhase, reasoningEffort, serviceTier, cache,
   canRetryStream, streamRetries, streamRetryDelay,
 }) {
   const isSiwc = connection?.authType === 'siwc';
@@ -292,7 +293,7 @@ async function generateResponses({
     lastStatus = 0;
     singleToolCall = isSiwc && bodyPayload.parallel_tool_calls === false;
     return await requestProviderStream(url, {
-      method: 'POST', headers, body: JSON.stringify(bodyPayload), signal, redirect: 'error',
+      method: 'POST', headers, body: wireBody(bodyPayload, headers, wire), signal, redirect: 'error',
     }, {
       apiKey: connection.apiKey, formatError, avoidReplay: isSiwc, onPost, onTransportFailure,
       onResponseHeaders: (resHeaders, status) => { lastStatus = status; onResponseHeaders?.(resHeaders, status); },
@@ -301,7 +302,7 @@ async function generateResponses({
       lastStatus = response.status;
       return readResponses(response, emitChunk, {
         openai, formatError, apiKey: connection.apiKey, signal, onUsage, onPhase, fallbackModel: connection.model,
-        subscription: isSiwc, providerIdle,
+        subscription: isSiwc, providerIdle, wire,
         callableTools: bodyPayload.tool_choice === 'none' ? undefined : bodyPayload.tool_choice?.tools ?? bodyPayload.tools,
       });
     });

@@ -752,7 +752,7 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
             'function upa(a){a.pollTimer!==null&&(clearInterval(a.pollTimer),a.pollTimer=null)}'
         )
         patched = patch_source(source + mendel_fixture)
-        self.assertIn(",t,agyLabShowRoles,agyLabDefExec,agyLabExecIdx,a.orchestratorPick", patched)
+        self.assertIn(",t,agyLabPlanConflicts,agyLabExecConflicts,agyLabShowRoles,agyLabDefExec,agyLabExecIdx,a.orchestratorPick", patched)
         self.assertIn("agyLabEmptyRetries", patched)
         result = run_renderer(patched, """
             // 1. Verify memoized provider recomputes when only agyLabShowRoles flips (pref change with empty roles).
@@ -908,3 +908,18 @@ const indicator=localPrefs?.get("contextUsageIndicatorEnabled")==="true";
     def test_unknown_selection_persistence_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Unsupported runtime"):
             patch_source(NATIVE_PICKER)
+
+    def test_243_accepts_conditional_ve_key_and_multiline_loading_reason(self):
+        source = (NATIVE_PICKER + MODERN_REQUEST).replace(
+            'submenuCollisionBoundary:"viewport",hideThinkingEffort:g,veKey:"v211"',
+            'submenuCollisionBoundary:"viewport",hideThinkingEffort:g,veKey:r?"v211":void 0',
+        ).replace(
+            'machineLoading?loading:void 0',
+            'machineLoading?ec:void 0',
+        ).replace(
+            'loading=chrome.i18n.getMessage("100")',
+            'loading=chrome.i18n.getMessage("100"),\n  ec=loading',
+        )
+        patched = patch_source(source)
+        self.assertIn('veKey:r?"v211":void 0', patched)
+        self.assertIn('cc===null?agyLabRoleMessage:', patched)

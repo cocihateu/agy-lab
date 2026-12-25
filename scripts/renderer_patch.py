@@ -1,19 +1,19 @@
 """Patch the copied language server's bundled renderer at build time."""
 
-import io
 import mmap
 import re
 import shutil
 import struct
 import subprocess
 import sys
-import zipfile
 import zlib
 from pathlib import Path
 
 from bundle_gemini_layouts import LAYOUTS as GEMINI_LAYOUTS
 from renderer_gemini import patch_gemini_models
+from renderer_model_labels import patch_model_labels
 from renderer_selection import patch_external_selection
+from renderer_subagents import patch_subagent_models
 from renderer_roles import IDENT, patch_source as patch_orchestrator, replace_one
 
 
@@ -31,10 +31,13 @@ def inject_powertools_scope_bridge(source):
     return result.stdout.decode("utf-8")
 
 
-def patch_source(source, *, powertools_scope_bridge=False, local_gemini=False):
+def patch_source(source, *, powertools_scope_bridge=False, local_gemini=False, compact_model_labels=False):
     source = patch_orchestrator(source)
+    if compact_model_labels:
+        source = patch_model_labels(source)
     if local_gemini:
         source = patch_gemini_models(source)
+    source = patch_subagent_models(source)
     # Keep the native account preference and local switch; only default an absent value to on.
     source = replace_one(
         source, r'(?<![\w$])([\w$]+\?\.get\("contextUsageIndicatorEnabled"\))==="true"',
@@ -92,18 +95,6 @@ def find_renderer(binary):
     return entry
 
 
-def read_renderer_catalog(binary_path):
-    """Read the English messages from the same embedded ZIP as the patched main.js."""
-    with Path(binary_path).open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as binary:
-        _, start, end = _renderer_archive(binary)
-        archive = io.BytesIO(binary[start:end])
-    with zipfile.ZipFile(archive) as bundle:
-        name = "i18n/en.json"
-        if bundle.namelist().count(name) != 1:
-            raise RuntimeError(f"Expected exactly one {name} in the embedded renderer ZIP")
-        return bundle.read(name)
-
-
 def patch_desktop_renderer(binary_path, platform, arch, version, *, powertools_scope_bridge=False):
     # The local Hub owns the key setting. SSH and WSL servers do not get a desktop REST client.
     local_gemini = (platform, arch, version) in GEMINI_LAYOUTS
@@ -154,6 +145,21 @@ def compress_renderer(data, capacity):
 def patch_native_i18n(source):
     # Enable AGY 2.41+ built-in multi-language packs unconditionally (including signed-out
     # and local Gemini API key sessions) and expose the controller as Powertools' SSOT.
+    post_tos = (
+        rf'(?<![\w$])({IDENT})=({IDENT})\(\{{enabled:{IDENT},'
+        rf'(storageService:{IDENT}\(\),)appConfigLocale:window\.__APP_CONFIG__\?\.locale\|\|void 0,'
+        rf'autoSwitchMode:"post_tos"\}}\)'
+    )
+    if re.search(post_tos, source):
+        return replace_one(
+            source, post_tos,
+            lambda m: (
+                f'{m[1]}=(globalThis.__agyLabNativeI18n=(c=>{{const o=c.setEnabled,r=c.setAutoSwitchReady;'
+                f'c.setEnabled=(_,s)=>o(!0,s);c.setAutoSwitchReady=()=>r(!0);return c}})('
+                f'{m[2]}({{enabled:!0,{m[3]}appConfigLocale:window.__APP_CONFIG__?.locale||void 0}})))'
+            ),
+            "built-in i18n enablement",
+        )
     modern = (
         rf'(?<![\w$])({IDENT})=({IDENT})\(\{{enabled:{IDENT}\({IDENT},{IDENT}\),'
         rf'(storageService:{IDENT}\(\),)appConfigLocale:window\.__APP_CONFIG__\?\.locale\|\|void 0\}}\)'
@@ -179,10 +185,14 @@ def patch_renderer(binary_path, *, version=None, powertools_scope_bridge=False, 
         with mmap.mmap(stream.fileno(), 0) as binary:
             local, central, data_start, size = find_renderer(binary)
             source = zlib.decompress(binary[data_start:data_start + size], -15).decode("utf-8")
-            if version in ("2.41.1", "2.41.2", "2.42.0"):
+            supported_desktop = version in ("2.41.1", "2.41.2", "2.42.0", "2.43.0")
+            if supported_desktop:
                 source = patch_external_selection(source)
                 source = patch_native_i18n(source)
-            patched = patch_source(source, powertools_scope_bridge=powertools_scope_bridge, local_gemini=local_gemini)
+            patched = patch_source(
+                source, powertools_scope_bridge=powertools_scope_bridge,
+                local_gemini=local_gemini, compact_model_labels=supported_desktop,
+            )
             updated = patched.encode("utf-8")
             compressed = compress_renderer(updated, size)
             metadata = struct.pack("<III", zlib.crc32(updated), len(compressed), len(updated))

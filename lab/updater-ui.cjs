@@ -1,6 +1,7 @@
 'use strict';
 
 const { compareVersions, formatBytes, isAllowedReleasePage } = require('./update-core.cjs');
+const { latestComponentLinuxServerVersion } = require('./updater-components.cjs');
 
 const UpdateState = Object.freeze({
   Idle: 'idle',
@@ -145,6 +146,18 @@ function createNativeDialogs({ dialog, shell, getParentWindow }) {
       });
       if (response === 0) openRelease(release.releaseUrl);
     },
+    async promptSystemRetry(message) {
+      const { response } = await show({
+        type: 'warning',
+        title: '更新连接失败',
+        message: '是否仅本次更新改用系统网络？',
+        detail: `系统网络可能直连。模型和账号仍使用原来的代理设置。\n\n${message}`,
+        buttons: ['使用系统网络重试', '取消'],
+        defaultId: 1,
+        cancelId: 1,
+      });
+      return response === 0;
+    },
     showCheckError(message) {
       return show({
         type: 'error',
@@ -180,7 +193,8 @@ function createNativeDialogs({ dialog, shell, getParentWindow }) {
       return response === 0;
     },
     async promptConfirmUpdate(evaluation) {
-      const sizeText = evaluation.asset?.size ? `下载体积：约 ${formatBytes(evaluation.asset.size)}` : '';
+      const { downloadSize: totalSize = evaluation.asset?.size } = evaluation;
+      const sizeText = totalSize ? `下载体积：约 ${formatBytes(totalSize)}` : '';
       const summary = formatReleaseSummary(evaluation.release.notes);
       const detail = [
         `当前版本：v${evaluation.currentLab}${evaluation.currentAg ? `（Antigravity ${evaluation.currentAg}）` : ''}`,
@@ -215,7 +229,8 @@ function createNativeDialogs({ dialog, shell, getParentWindow }) {
       } else if (evaluation.sourceSupported === false) {
         guidance = `新版 AGY Lab v${evaluation.targetLab} 已不再支持原版 ${localAg}，需先升级原版至 ${latestAg}。`;
       } else if (evaluation.sshServerMismatch) {
-        const sshVer = evaluation.release?.sshServerVersion || latestAg;
+        const sshVer = evaluation.release?.sshServerVersion ||
+          latestComponentLinuxServerVersion(evaluation.release, null, compareVersions) || latestAg;
         guidance = `当前版本启用了 SSH/WSL，发布包内置语言服务为 ${sshVer}，需先升级原版至 ${latestAg}。`;
       }
       const action = canLaunchOfficial ? '打开原版 Antigravity 更新' : '我将手动更新原版';
@@ -225,7 +240,7 @@ function createNativeDialogs({ dialog, shell, getParentWindow }) {
       const uiCompatWarning = evaluation.latestAgZhIncompatible
         ? `注意：新版中文补丁暂未适配 Antigravity ${latestAg}，升级原版后将只能以英文界面构建。`
         : (evaluation.latestAgPowertoolsIncompatible
-          ? `注意：新版 Agy Powertools 暂未适配 Antigravity ${latestAg}，升级原版后将只能以英文界面构建。`
+          ? `注意：新版 AGY Lab 增强界面暂未适配 Antigravity ${latestAg}，升级原版后将只能以原生界面构建。`
           : '');
       const detail = [guidance, instructions, uiCompatWarning, summary ? `\n${summary}` : ''].filter(Boolean).join('\n');
       const buttons = evaluation.canUpdateLabOnly ? [action, '暂不升级原版，仅更新 Lab', '稍后'] : [action, '稍后'];
@@ -281,8 +296,8 @@ function createNativeDialogs({ dialog, shell, getParentWindow }) {
     async promptPowertoolsIncompatible(evaluation) {
       const { response } = await show({
         type: 'warning',
-        title: 'Agy Powertools 暂未适配',
-        message: `AGY Lab v${evaluation.release.labVersion} 内置的 Agy Powertools 暂未适配 Antigravity ${evaluation.targetAg}`,
+        title: 'AGY Lab 增强界面暂未适配',
+        message: `AGY Lab v${evaluation.release.labVersion} 的增强界面暂未适配 Antigravity ${evaluation.targetAg}`,
         detail: '可以暂缓更新等待适配，或先以原版原生界面更新。',
         buttons: ['暂缓更新', '以原生界面更新', '查看发布说明'],
         defaultId: 0,

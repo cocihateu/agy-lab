@@ -49,6 +49,7 @@ test('all shared Lab UI browser scripts and combined injection bundles parse cle
     'lab-panel-chatgpt.js',
     'lab-panel-models.js',
     'lab-panel-env.js',
+    'lab-panel-subagents.js',
     'lab-panel-popover.js',
     'lab-standalone-host.js',
   ]) {
@@ -93,7 +94,7 @@ test('all shared Lab UI browser scripts and combined injection bundles parse cle
   sandbox.globalThis = sandbox;
   sandbox.dispatchEvent = () => {};
   vm.runInNewContext(powertoolsBundle, sandbox, { filename: 'lab-powertools-bundle.js' });
-  for (const fn of ['createLabApi', 'mountGoogleAccounts', 'mountChatgptAccounts', 'mountAccountsPanel', 'mountModelsPanel', 'mountEnvPanel']) {
+  for (const fn of ['createLabApi', 'mountGoogleAccounts', 'mountChatgptAccounts', 'mountAccountsPanel', 'mountModelsPanel', 'mountEnvPanel', 'mountSubagentModelsPanel']) {
     assert.equal(typeof sandbox.__agyLabUi?.[fn], 'function', `__agyLabUi.${fn} must register`);
   }
 });
@@ -120,7 +121,7 @@ function rendererFixture() {
   const document = Object.assign(makeNode('document'), {
     documentElement: makeNode('html'), body: makeNode('body'),
     createElement: makeNode, createElementNS: (_ns, tag) => makeNode(tag),
-    createTextNode: text => makeNode('#text', text), querySelector: () => null,
+    createTextNode: text => makeNode('#text', text), querySelector: () => null, querySelectorAll: () => [],
   });
   const sandbox = {
     document, location: { pathname: '/' }, navigator: { language: 'en-US' },
@@ -208,7 +209,11 @@ test('API model panel keeps its endpoint form mounted and excludes subscription 
     discover: async input => { calls.push(input); return [model]; },
     saveDiscovered: async input => {
       calls.push(input);
-      const saved = nextSaved ? nextSaved() : savedModel('new-api', model.id, baseUrl, 'api');
+      const source = input.connectionId ? rows.find(r => r.id === input.connectionId) : null;
+      const saved = nextSaved ? nextSaved() : {
+        ...savedModel('new-api', input.models[0].id, source?.baseUrl || input.baseUrl || baseUrl, 'api'),
+        ...((source?.wireApi || input.wireApi) ? { wireApi: source?.wireApi || input.wireApi } : {}),
+      };
       rows.push(saved);
       return [saved];
     },
@@ -263,14 +268,35 @@ test('API model panel keeps its endpoint form mounted and excludes subscription 
   assert.equal(findButton(picker, 'Add selected').disabled, false);
   await submitModel(picker, model);
   assert.deepEqual({ ...calls[1], models: Array.from(calls[1].models) }, { baseUrl, apiKey: 'example-only', models: [model] });
-  assert.equal(picker.hidden, true);
-  assert.equal(endpoint.value, '');
+  assert.equal(picker.hidden, false, 'picker stays open for adding more models without refetching');
+  assert.equal(endpoint.value, baseUrl);
+  assert.equal(endpoint.disabled, true);
   assert.equal(keyInput.value, '');
-  assert.equal(filter.value, '');
+  assert.equal(keyInput.disabled, true);
+  assert.equal(keyInput.placeholder, 'Uses saved key');
+  assert.equal(findButton(body, 'New endpoint').hidden, false);
+  assert.match(picker.textContent, /Added/);
+  assert.equal(filter.value, model.id);
+  assert.equal(findButton(picker, 'Add selected').disabled, true);
   assert.equal(findNode(body, node => node.type === 'url'), endpoint);
   for (let node = endpoint; node && node !== body; node = node.parentElement) assert.equal(node.hidden, false);
   assert.match(body.textContent, /Saved 1 model/);
   assert.match(body.textContent, /example-model/);
+  // Closing the picker keeps the saved source active so refetching reuses connectionId.
+  calls.length = 0;
+  findButton(picker, 'Close').listeners.get('click')();
+  assert.equal(picker.hidden, true);
+  assert.equal(endpoint.value, baseUrl);
+  assert.equal(endpoint.disabled, true);
+  fetchFromForm();
+  await new Promise(setImmediate);
+  assert.deepEqual({ ...calls.shift() }, { connectionId: 'new-api' });
+  findButton(body, 'New endpoint').listeners.get('click')();
+  assert.equal(picker.hidden, true);
+  assert.equal(endpoint.value, '');
+  assert.equal(endpoint.disabled, false);
+  assert.equal(keyInput.disabled, false);
+  assert.equal(filter.value, '');
 
   // Selecting Claude / Gemini sends wireApi and auto-detects from URL when untouched.
   const formatSelect = findNode(body, node => node.tagName === 'select' && node.attrs['aria-label'] === 'API Format');
@@ -318,15 +344,22 @@ test('API model panel keeps its endpoint form mounted and excludes subscription 
   assert.deepEqual(JSON.parse(JSON.stringify(calls.shift())), {
     baseUrl: geminiUrl, apiKey: 'gem-key', wireApi: 'gemini', models: [{ id: 'gemini-2.5-pro' }], manual: true,
   });
+  // After manual save on a new endpoint, the saved source stays active for further additions.
+  assert.equal(endpoint.value, geminiUrl);
+  assert.equal(endpoint.disabled, true);
+  assert.equal(keyInput.value, '');
+  assert.equal(keyInput.placeholder, 'Uses saved key');
+  const manualRow = findNode(body, node => node.dataset.testid === 'agy-lab-manual-model');
+  assert.equal(manualRow.hidden, false);
+  findButton(body, 'New endpoint').listeners.get('click')();
 
   // Manual row stays reachable on a saved source (not only custom) and sends connectionId.
   const list = findNode(body, node => node.tagName === 'ul');
-  const fetchSavedBtn = findButton(list, 'Fetch');
+  const fetchSavedBtn = findButton(list, 'Use saved key');
   fetchSavedBtn.listeners.get('click')();
   await new Promise(setImmediate);
   await new Promise(setImmediate);
   calls.length = 0;
-  const manualRow = findNode(body, node => node.dataset.testid === 'agy-lab-manual-model');
   assert.equal(manualRow.hidden, true);
   findButton(body, 'Add manually').listeners.get('click')();
   assert.equal(manualRow.hidden, false);
@@ -337,6 +370,13 @@ test('API model panel keeps its endpoint form mounted and excludes subscription 
   await new Promise(setImmediate);
   assert.deepEqual(JSON.parse(JSON.stringify(calls.shift())), {
     connectionId: 'api-saved', models: [{ id: 'manual-saved-model' }], manual: true,
+  });
+  assert.equal(endpoint.value, baseUrl);
+  assert.equal(findButton(body, 'New endpoint').hidden, false);
+  // Saving another model on the active saved source keeps the original connectionId.
+  await submitModel(picker, model);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.shift())), {
+    connectionId: 'api-saved', models: [model],
   });
 
   // Manual addition on a private cleartext HTTP endpoint warns about plaintext transport.
@@ -407,7 +447,7 @@ test('ChatGPT accounts fetch and save subscription models in place without showi
   assert.doesNotMatch(modelsRoot.textContent, /ChatGPT 订阅|api\.openai\.com/);
   assert.match(subscription.textContent, /Saved 1 model/);
   assert.equal(modelsRoot.hidden, false);
-  assert.equal(findButton(subscription, 'Fetch'), undefined, 'only the section header fetches subscription models');
+  assert.equal(findButton(subscription, 'Use saved key'), undefined, 'only the section header fetches subscription models');
   accounts.destroy();
 });
 
@@ -1181,6 +1221,120 @@ test('lab-panel-popover mounts inside the native scrollable quota list instead o
   mutationCb();
   assert.match(injected.textContent, /ChatGPT Subscription/);
   assert.match(injected.textContent, /Weekly limit/);
+});
+
+test('makeText defaults to Chinese only for zh locales and empty input, English for other official locales', () => {
+  const { sandbox, run } = rendererFixture();
+  run('lab-panel-core.js');
+  const { makeText } = sandbox.__agyLabUi;
+  for (const lang of ['zh-CN', 'zh-TW', '', undefined]) {
+    assert.equal(makeText(lang)('中文', 'English'), '中文', `lang=${String(lang)}`);
+  }
+  for (const lang of ['en', 'en-US', 'ja', 'ko', 'fr', 'de', 'pl', 'es-419', 'pt-BR']) {
+    assert.equal(makeText(lang)('中文', 'English'), 'English', `lang=${lang}`);
+  }
+});
+
+test('standalone page prioritizes native i18n locale and live-updates on locale switch', () => {
+  const { sandbox, run, document } = rendererFixture();
+  const listeners = new Set();
+  let snapshot = { locale: 'en', preference: 'en' };
+  sandbox.navigator.language = 'zh-CN';
+  sandbox.__agyLabNativeI18n = {
+    getLocaleSnapshot: () => snapshot,
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+  let openPanel;
+  sandbox.__agyLabUi.createLabApi = () => ({ onOpenPanel: cb => { openPanel = cb; } });
+  sandbox.__agyLabUi.mountAccountsPanel = () => ({ destroy() {} });
+  sandbox.__agyLabUi.mountModelsPanel = () => ({ destroy() {} });
+  sandbox.__agyLabUi.mountSubagentModelsPanel = () => ({ destroy() {} });
+  sandbox.__agyLabUi.mountEnvPanel = () => ({ destroy() {} });
+  run('lab-standalone-host.js');
+
+  const tabLabels = () => descendants(document.body)
+    .filter(node => node.attrs.role === 'tab')
+    .map(node => node.textContent);
+
+  openPanel({ tab: 'accounts' });
+  assert.deepEqual(tabLabels(), ['Accounts & Models', 'Environment & Tools']);
+
+  snapshot = { locale: 'zh-CN', preference: 'zh-CN' };
+  for (const fn of [...listeners]) fn();
+  assert.deepEqual(tabLabels(), ['账号与模型', '环境与工具']);
+
+  snapshot = { locale: 'ja', preference: 'ja' };
+  for (const fn of [...listeners]) fn();
+  assert.deepEqual(tabLabels(), ['Accounts & Models', 'Environment & Tools']);
+
+  sandbox.__agyLabStandalone.closePage();
+  assert.equal(listeners.size, 0);
+});
+
+test('native popover quota rows prioritize official i18n locale over yielded Powertools language', () => {
+  const { sandbox, run, document } = rendererFixture();
+  sandbox.setTimeout = () => 0;
+  sandbox.clearTimeout = () => {};
+  sandbox.__agyLabManaged = true;
+  sandbox.__agyLocalization = { language: 'en' };
+  sandbox.__agyLocalePack = null;
+  sandbox.navigator.language = 'ja-JP';
+  const panel = document.createElement('div');
+  panel.setAttribute('data-testid', 'model-quota-panel');
+  panel.getAttribute = k => panel.attrs[k] ?? null;
+  const header = document.createElement('div');
+  header._text = '使用量';
+  panel.append(header);
+  document.body.append(panel);
+  const findPopover = () => descendants(panel).find(n => n.attrs['data-agy-lab-quota-popover']) || null;
+  panel.querySelector = sel => (sel === '[data-agy-lab-quota-popover]' ? findPopover() : null);
+  document.querySelectorAll = sel => (sel === '[data-testid="model-quota-panel"]' ? [panel] : []);
+  const snapshot = {
+    revision: 3,
+    expiresAt: Date.now() + 60_000,
+    accounts: [{
+      active: true,
+      status: 'connected',
+      sharing: true,
+      weekly: { remainingFraction: 0.8, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
+      fiveHour: { remainingFraction: 0.5, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
+    }],
+  };
+  let quotaChangeCb;
+  let nativeI18nSubCb;
+  sandbox.__agyLabUi.createLabApi = () => ({
+    siwcQuota: async () => snapshot,
+    onSiwcQuotaChange: fn => { quotaChangeCb = fn; return () => {}; },
+  });
+  sandbox.__agyLabNativeI18n = {
+    getLocaleSnapshot: () => ({ locale: 'zh-CN', preference: 'zh-CN' }),
+    subscribe: fn => { nativeI18nSubCb = fn; return () => {}; },
+  };
+  run('lab-panel-popover.js');
+
+  // Official zh-CN + Powertools yielding to en still renders Chinese quota rows.
+  quotaChangeCb(snapshot);
+  let injected = findPopover();
+  assert.ok(injected);
+  assert.match(injected.textContent, /ChatGPT 订阅/);
+  assert.match(injected.textContent, /周限额/);
+  assert.match(injected.textContent, /5 小时限额/);
+
+  // Live native locale switch re-renders the open popover into English fallback for ja.
+  sandbox.__agyLabNativeI18n = { getLocaleSnapshot: () => ({ locale: 'ja', preference: 'ja' }) };
+  header._text = '週間制限';
+  nativeI18nSubCb();
+  injected = findPopover();
+  assert.match(injected.textContent, /ChatGPT Subscription/);
+  assert.match(injected.textContent, /Weekly limit/);
+  assert.match(injected.textContent, /5-hour limit/);
+
+  // Without native i18n controller (legacy <= 2.40), fallback uses __agyLocalization.language.
+  sandbox.__agyLabNativeI18n = undefined;
+  sandbox.__agyLocalization = { language: 'zh-CN' };
+  quotaChangeCb({ ...snapshot, revision: 5 });
+  injected = findPopover();
+  assert.match(injected.textContent, /ChatGPT 订阅/);
 });
 
 test('Google import binds selections to the displayed preview and discards stale lookups', async () => {

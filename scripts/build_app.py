@@ -16,10 +16,12 @@ def is_windows_source():
 
 
 def is_linux_source():
+    from platform_linux import has_linux_executable
+
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--source", type=Path)
     args, _ = parser.parse_known_args()
-    return args.source is not None and (args.source / "antigravity").is_file()
+    return args.source is not None and has_linux_executable(args.source)
 
 
 def main():

@@ -32,7 +32,11 @@ def patch_picks(source):
     picks = re.findall(rf'(?<![\w$])({IDENT})={IDENT}\.orchestratorModelPicked\b', source)
     if len(picks) != 1:
         raise RuntimeError(f"Unsupported runtime: expected one Orchestrator pick action, found {len(picks)}")
-    helpers = Path(__file__).with_name("orchestrator_picks.js").read_text(encoding="utf-8")
+    helpers = (
+        Path(__file__).with_name("model_labels.js").read_text(encoding="utf-8")
+        + "\n"
+        + Path(__file__).with_name("orchestrator_picks.js").read_text(encoding="utf-8")
+    )
     # The host has finished selecting the app variant, but no window can send yet.
     source = replace_one(
         source,
@@ -109,18 +113,32 @@ def patch_role_provider(source):
             )
             + f',agyLabDefExec=(0,{m["react"]}.useMemo)(()=>{m["pickDef"]}({m["exec"]},"executor",{m["roles"]}),[{m["exec"]},{m["roles"]}])'
             + f',agyLabExecIdx=(0,{m["react"]}.useMemo)(()=>{m["exec"]}.length>0?{m["buildIdx"]}({m["exec"]},{m["grouped"]}):{m["emptyMap"]},[{m["exec"]},{m["grouped"]}])'
+            + f',agyLabPlanConflicts=(0,{m["react"]}.useMemo)(()=>agyLabBuildConflicts({m["plan"]}.map(agyItem=>agyItem.label)),[{m["plan"]}])'
+            + f',agyLabExecConflicts=(0,{m["react"]}.useMemo)(()=>agyLabBuildConflicts({m["exec"]}.map(agyItem=>agyItem.label)),[{m["exec"]}])'
         ),
         "Orchestrator provider executor memos",
     )
+    ctx_match = re.search(
+        rf'(?<![\w$])orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),(?=(?:hasModelIcons:{IDENT},)?bestOfNConfig:|orchestratorPick:{IDENT}\.orchestratorPick,hasModelIcons:)',
+        source,
+    )
+    if not ctx_match:
+        raise RuntimeError("Unsupported runtime: missing Orchestrator provider context")
+    window = source[max(0, ctx_match.start() - 450):ctx_match.start()]
+    groups_matches = list(re.finditer(rf'(?<![\w$])groups:({IDENT}),', window))
+    if not groups_matches:
+        raise RuntimeError("Unsupported runtime: missing Orchestrator provider groups")
+    groups_var = groups_matches[-1].group(1)
     source = replace_one(
         source,
         rf'(?<![\w$])orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),(?=(?:hasModelIcons:{IDENT},)?bestOfNConfig:|orchestratorPick:{IDENT}\.orchestratorPick,hasModelIcons:)',
-        r'orchestratorDefaultPlanner:\g<defPlan>,agyLabShowRoles,orchestratorDefaultExecutor:agyLabDefExec,orchestratorExecutorIndex:agyLabExecIdx,',
+        rf'orchestratorDefaultPlanner:\g<defPlan>,agyLabMenuConflicts:agyLabGroupConflicts({groups_var}),agyLabPlanConflicts,agyLabExecConflicts,agyLabShowRoles,orchestratorDefaultExecutor:agyLabDefExec,orchestratorExecutorIndex:agyLabExecIdx,',
         "Orchestrator provider executor context",
     )
     # 2.42 memoizes the ModelSelectorProvider context value; keep injected values in its dependency list.
     memo_deps = (
-        rf'(orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),agyLabShowRoles,'
+        rf'(orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),agyLabMenuConflicts:agyLabGroupConflicts\([^)]+\),'
+        rf'agyLabPlanConflicts,agyLabExecConflicts,agyLabShowRoles,'
         rf'orchestratorDefaultExecutor:agyLabDefExec,orchestratorExecutorIndex:agyLabExecIdx,'
         rf'[^}}]+?\}}\),\[[^\]]+?,(?P=defPlan))(?=,)'
     )
@@ -128,7 +146,7 @@ def patch_role_provider(source):
         source = replace_one(
             source,
             memo_deps,
-            r'\1,agyLabShowRoles,agyLabDefExec,agyLabExecIdx',
+            r'\1,agyLabPlanConflicts,agyLabExecConflicts,agyLabShowRoles,agyLabDefExec,agyLabExecIdx',
             "Orchestrator provider executor context dependencies",
         )
     return source
@@ -245,6 +263,7 @@ def patch_picker_menu(source):
             f'selected:{m["sel"]},defaultModelOption:{m["defOpt"] or "undefined"},onPick:{m["onPick"]},'
             f'defaultOption:{m["defChoice"]},collisionBoundary:{m["bound"]},'
             f'hideThinkingEffort:{m["hide"] or "false"},veKey:{m["veKey"] or "undefined"},roles:agyLabRoles}});'
+            f'const agyRowConflicts=agyLabRowsConflicts({m["rows"]});'
             f'{m["ret"]}'
         )
 
@@ -346,7 +365,7 @@ def patch_trigger_button(source):
         rf'(?<![\w$])orchestratorPlanners:(?P<plan>{IDENT}),'
         rf'orchestratorExecutors:(?P<exec>{IDENT}),orchestratorPlannerIndex:(?P<planIdx>{IDENT}),'
         rf'orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),orchestratorPick:(?P<pick>{IDENT}),'
-        rf'contextWindow:(?P<mid>{IDENT}(?:,[^{{}};]{{0,250}})?\}}={IDENT}\(\),[^;]{{0,450}}?;\s*(?:[^;]{{0,120}};)?)'
+        rf'contextWindow:(?P<mid>{IDENT}(?:,[^{{}};]{{0,250}})?\}}={IDENT}\(\),[^;]{{0,450}}?;\s*(?:[^;]{{0,120}};){{0,2}})'
         rf'(?P<setting>{IDENT})=(?P<hook>{IDENT}\((?P=plan),[^;]+?\));'
         rf'var (?P<isDef>{IDENT})=(?P=setting)\.isServerDefault,(?P<curPlan>{IDENT})=(?P=setting)\.planner,'
         rf'(?P<between>.{{0,3000}}?)'
@@ -377,21 +396,31 @@ def _build_orchestrator_row_replacement(m, exec_var, pick_var):
     plan_opt_marker = f'{plan_opt}={is_def}?void 0:'
     plan_opt_start = original.index(plan_opt_marker) if plan_opt_marker in original else original.index(f'{row_label}=')
     setup = original[:plan_opt_start]
+    marker = '"data-testid":"model-selector-orchestrator-model",'
+    if marker not in m["jsx"]:
+        raise RuntimeError("Unsupported runtime: missing Orchestrator model label element")
+    jsx = m["jsx"].replace(marker, marker + 'title:agyRowTitle,', 1)
     return (
         f'{setup}'
         f'{plan_opt}={is_def}||{cur_plan}<0?void 0:{plan}.find(agyItem=>agyItem.value==={cur_plan})??{def_plan_opt};'
         f'let agyDefExecOpt={exec_var}.find(agyItem=>agyItem.value===agyLabDefExec)??agyLabDefExecOpt,'
         f'agyExecOpt={is_def}||agyLabExec<0?void 0:{exec_var}.find(agyItem=>agyItem.value===agyLabExec)??agyDefExecOpt,'
-        f'agyPlanText={cur_plan}<0?"Unavailable":{plan_opt}?agyLabNormalizeTooltipEffort({fmt}({plan_opt},{plan_idx},{hide})):"",'
-        f'agyExecText=agyLabExec<0?"Unavailable":agyExecOpt?agyLabNormalizeTooltipEffort({fmt}(agyExecOpt,agyLabExecIdx,{hide})):"";'
+        f'agyPlanFull={cur_plan}<0?"Unavailable":{plan_opt}?agyLabNormalizeTooltipEffort({fmt}({plan_opt},{plan_idx},{hide})):"",'
+        f'agyExecFull=agyLabExec<0?"Unavailable":agyExecOpt?agyLabNormalizeTooltipEffort({fmt}(agyExecOpt,agyLabExecIdx,{hide})):"",'
+        f'agyPlanText={cur_plan}<0?"Unavailable":agyLabShortFormatted({plan_opt},agyPlanFull,agyLabPlanConflicts),'
+        f'agyExecText=agyLabExec<0?"Unavailable":agyLabShortFormatted(agyExecOpt,agyExecFull,agyLabExecConflicts),'
+        f'agyFullRow={is_def}?"":(agyLabExec<0?agyLabOrchestratorLabel(agyPlanFull,agyExecFull):agyPlanFull||agyExecFull);'
         f'{row_label}={is_def}?"Default (Gemini Pro)":'
         '(agyLabExec<0?agyLabOrchestratorLabel(agyPlanText,agyExecText):agyPlanText||agyExecText)'
         f'||{fallback};'
+        f'const agyRowTitle=agyLabDiffTitle({row_label},agyFullRow);'
         f'{on_def}=()=>{{{set_ov}("default");{select_model}({kept})}};'
-        f'{m["jsx"]}min-w-56 max-w-80{m["slcOpen"]}'
+        f'{jsx}min-w-56 max-w-80{m["slcOpen"]}'
         f'onPick:{opt}=>{{{set_ov}(agyLabPickRole({pick_var}?.model,"planner",{opt}.value));{select_model}({kept})}},'
         f'agyLabRoles:{{isDefault:{is_def},plannerSummary:{is_def}?"Default":agyPlanText,'
+        f'plannerTitle:{is_def}?void 0:agyLabDiffTitle(agyPlanText,agyPlanFull),'
         f'executorSummary:{is_def}?"Default":agyExecText,'
+        f'executorTitle:{is_def}?void 0:agyLabDiffTitle(agyExecText,agyExecFull),'
         f'executor:{exec_var}.length>0||agyLabExec<0?{{rows:agyLabExecRows,index:agyLabExecIdx,'
         f'selected:{active}?agyExecOpt:void 0,defaultModelOption:agyDefExecOpt,'
         f'onPick:{opt}=>{{{set_ov}(agyLabPickRole({pick_var}?.model,"executor",{opt}.value));{select_model}({kept})}}'
@@ -412,7 +441,7 @@ def patch_orchestrator_row(source):
             f'orchestratorExecutors:{m["exec"]},orchestratorPlannerIndex:{m["planIdx"]},'
             f'orchestratorDefaultPlanner:{m["defPlan"]},orchestratorExecutorIndex:agyLabExecIdx,'
             f'orchestratorDefaultExecutor:agyLabDefExecOpt,orchestratorPick:{m["pick"]},'
-            f'agyLabShowRoles,{role_menu_condition(m)}'
+            f'agyLabMenuConflicts,agyLabPlanConflicts,agyLabExecConflicts,agyLabShowRoles,{role_menu_condition(m)}'
             f'{{defaultPlanner:{m["setPlan"]},defaultExecutor:agyLabDefExec,isSettingsCustom:{m["custom"]},'
             f'isServerDefault:{m["isDef"]},planner:{m["curPlan"]},executor:agyLabExec,setOverride:{m["setOv"]}}}'
             f'{m["hook"]},{m["rows"]}=(0,{m["react"]}.useMemo)(()=>{m["isOrch"]}?{m["buildRows"]}'
@@ -429,7 +458,7 @@ def patch_orchestrator_row(source):
             f'orchestratorExecutors:{m["exec"]},orchestratorPlannerIndex:{m["planIdx"]},'
             f'orchestratorDefaultPlanner:{m["defPlan"]},orchestratorExecutorIndex:agyLabExecIdx,'
             f'orchestratorDefaultExecutor:agyLabDefExecOpt,orchestratorPick:{m["pick"]},'
-            f'agyLabShowRoles,{role_menu_condition(m)}'
+            f'agyLabMenuConflicts,agyLabPlanConflicts,agyLabExecConflicts,agyLabShowRoles,{role_menu_condition(m)}'
             f'{s}={m["hook"]},'
             f'{m["setPlan"]}={s}.defaultPlanner,agyLabDefExec={s}.defaultExecutor,'
             f'{m["custom"]}={s}.isSettingsCustom,{m["isDef"]}={s}.isServerDefault,'
@@ -444,7 +473,7 @@ def patch_orchestrator_row(source):
         rf'(?<![\w$])orchestratorPlanners:(?P<plan>{IDENT}),'
         rf'orchestratorExecutors:(?P<exec>{IDENT}),orchestratorPlannerIndex:(?P<planIdx>{IDENT}),'
         rf'orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),orchestratorPick:(?P<pick>{IDENT}),'
-        rf'(?P<mid>(?:hasModelIcons:{IDENT},)?contextWindow:{IDENT}\}}={IDENT}\(\),[^;]{{0,450}}?)'
+        rf'(?P<mid>(?:hasModelIcons:{IDENT},)?contextWindow:{IDENT}(?:,enableVeLogging:{IDENT})?\}}={IDENT}\(\),[^;]{{0,450}}?)'
         rf'\{{defaultPlanner:(?P<setPlan>{IDENT}),isSettingsCustom:(?P<custom>{IDENT}),'
         rf'isServerDefault:(?P<isDef>{IDENT}),planner:(?P<curPlan>{IDENT}),setOverride:(?P<setOv>{IDENT})\}}'
         rf'(?P<hook>={IDENT}\((?P=plan),(?P<isOrch>{IDENT}),(?P=pick),(?P=exec),{IDENT}\)),'
@@ -471,7 +500,7 @@ def patch_orchestrator_row(source):
             rf'onPick:(?P<opt>{IDENT})=>\{{(?P=opt)=(?P=opt)\.value;(?P=setOv)\('
             rf'\({IDENT}\?{IDENT}&&(?P=opt)===(?P=defPlanOpt)\?\.value:(?P=opt)===(?P=defPlanOpt)\?\.value\)'
             rf'\?{UNSPECIFIED}:(?P=opt)\);(?P=selectModel)\((?P=kept)\)\}},'
-            rf'(?P<slcTail>submenuCollisionBoundary:"viewport"(?:,hideThinkingEffort:(?P=hide),veKey:"v211")?)(?=\}}\))'
+            rf'(?P<slcTail>submenuCollisionBoundary:"viewport"(?:,hideThinkingEffort:(?P=hide),veKey:(?:{IDENT}\?"v211":void 0|"v211"))?)(?=\}}\))'
         )
         return replace_one(
             source, row_pattern,
@@ -482,7 +511,7 @@ def patch_orchestrator_row(source):
         rf'(?<![\w$])orchestratorPlanners:(?P<plan>{IDENT}),'
         rf'orchestratorExecutors:(?P<exec>{IDENT}),orchestratorPlannerIndex:(?P<planIdx>{IDENT}),'
         rf'orchestratorDefaultPlanner:(?P<defPlan>{IDENT}),orchestratorPick:(?P<pick>{IDENT}),'
-        rf'(?P<mid>(?:hasModelIcons:{IDENT},)?contextWindow:{IDENT}\}}={IDENT}\(\),[^;]{{0,450}}?)'
+        rf'(?P<mid>(?:hasModelIcons:{IDENT},)?contextWindow:{IDENT}(?:,enableVeLogging:{IDENT})?\}}={IDENT}\(\),[^;]{{0,450}}?)'
         rf'(?P<setting>{IDENT})=(?P<hook>{IDENT}\((?P=plan),(?P<isOrch>{IDENT}),(?P=pick),(?P=exec),{IDENT}\)),'
         rf'(?P<setPlan>{IDENT})=(?P=setting)\.defaultPlanner,(?P<custom>{IDENT})=(?P=setting)\.isSettingsCustom,'
         rf'(?P<isDef>{IDENT})=(?P=setting)\.isServerDefault,(?P<curPlan>{IDENT})=(?P=setting)\.planner,'
@@ -508,7 +537,7 @@ def patch_orchestrator_row(source):
         rf'onPick:(?P<opt>{IDENT})=>\{{(?P=opt)=(?P=opt)\.value;(?P=setOv)\('
         rf'\({IDENT}\?{IDENT}&&(?P=opt)===(?P=defPlanOpt)\?\.value:(?P=opt)===(?P=defPlanOpt)\?\.value\)'
         rf'\?{UNSPECIFIED}:(?P=opt)\);(?P=selectModel)\((?P=kept)\)\}},'
-        rf'(?P<slcTail>submenuCollisionBoundary:"viewport"(?:,hideThinkingEffort:(?P=hide),veKey:"v211")?)(?=\}}\))'
+        rf'(?P<slcTail>submenuCollisionBoundary:"viewport"(?:,hideThinkingEffort:(?P=hide),veKey:(?:{IDENT}\?"v211":void 0|"v211"))?)(?=\}}\))'
     )
 
     def replace_modern_row(m):
@@ -594,10 +623,10 @@ def patch_request_config(source):
     # 2.39+ builds the cached and live config separately; both must preserve the blocked state.
     modern_cfg = (
         rf'(?P<memo>\(0,{IDENT}\.useMemo\)\(\(\)=>\{{\s*)'
-        rf'(?P<mbody>if\({IDENT}\)return {IDENT}\([^)]+?,(?P<roles>{IDENT})\)\}},\['
+        rf'(?P<mbody>\s*if\({IDENT}\)return {IDENT}\([^)]+?,(?P<roles>{IDENT})(?:,{IDENT})?\)\}},\['
         rf'[^\]]+?\]\),(?P<cbVar>{IDENT})=\(0,{IDENT}\.useCallback\)\(\(\)=>\{{\s*)'
-        rf'(?P<cbody>if\({IDENT}&&{IDENT}\)\{{[^}}]+?{IDENT}\([^)]+?,(?P=roles)\)\}}\}},'
-        rf'\[[^\]]+?\]\),{IDENT}={IDENT}\?(?P=roles):void 0;return\(0,{IDENT}\.useMemo\)\(\(\)=>\(\{{config:{IDENT},orchestratorRequest:{IDENT},getLiveConfig:(?P=cbVar)\}}\))'
+        rf'(?P<cbody>\s*if\({IDENT}&&{IDENT}\)\{{[^}}]+?{IDENT}\([^)]+?,(?P=roles)(?:,{IDENT})?\)\}}\}},'
+        rf'\[[^\]]+?\]\),{IDENT}={IDENT}\?(?P=roles):void 0;return\(0,{IDENT}\.useMemo\)\(\(\)=>\(\{{config:{IDENT},\s*orchestratorRequest:{IDENT},getLiveConfig:(?P=cbVar)\}}\))'
     )
     return replace_one(
         source, modern_cfg,
@@ -627,7 +656,7 @@ def patch_sends(source):
     modern_reason = (config_prefix + rf'.{{0,2000}}?,\s*{IDENT}='
                      rf'(?={IDENT}\?(?:{IDENT}|"[^"]+"):\s*[^\n;]{{0,220}}"The models of this machine are still loading\.")')
     # 2.41+ localizes the loading reason before combining it with workspace/branch restrictions.
-    localized_reason = (config_prefix + rf'.{{0,1700}}?,(?P<loading>{IDENT})=chrome\.i18n\.getMessage\("\d+"\),'
+    localized_reason = (config_prefix + rf'.{{0,2400}}?,\s*(?P<loading>{IDENT})=chrome\.i18n\.getMessage\("\d+"\),'
                         rf'[^;]{{0,640}}?,\s*{IDENT}=(?=(?:{IDENT}\?{IDENT}:)+{IDENT}\?\?{IDENT}'
                         rf'\?\?\({IDENT}\?(?P=loading):void 0\),\{{dismissed:)')
     # 2.42 destructures {config, orchestratorRequest} directly and adds a third admin-disabled guard.

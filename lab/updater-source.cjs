@@ -55,10 +55,26 @@ function readJsonSafe(file) {
   }
 }
 
+function normalizeSshArches(value) {
+  if (!Array.isArray(value)) return null;
+  const normalized = new Set();
+  for (const arch of value) {
+    if (arch === 'x64' || arch === 'arm64') normalized.add(arch);
+  }
+  return ['x64', 'arm64'].filter(arch => normalized.has(arch));
+}
+
 function readBuildInfo(labDir = __dirname) {
   const file = path.join(labDir, 'build-info.json');
   const parsed = readJsonSafe(file);
   if (parsed && typeof parsed === 'object' && typeof parsed.labVersion === 'string') {
+    const ssh = parsed.ssh !== false;
+    let sshArches = null;
+    if (!ssh) sshArches = [];
+    else if (Array.isArray(parsed.sshArches)) {
+      const normalized = normalizeSshArches(parsed.sshArches);
+      sshArches = normalized && normalized.length > 0 ? normalized : null;
+    }
     return {
       labVersion: parsed.labVersion,
       antigravityVersion: typeof parsed.antigravityVersion === 'string' ? parsed.antigravityVersion : null,
@@ -67,7 +83,8 @@ function readBuildInfo(labDir = __dirname) {
       electronVersion: typeof parsed.electronVersion === 'string' ? parsed.electronVersion : null,
       zh: Boolean(parsed.zh),
       powertools: Boolean(parsed.powertools) && !parsed.zh,
-      ssh: parsed.ssh !== false,
+      ssh,
+      sshArches,
       wsl: Boolean(parsed.wsl),
       googleImport: Boolean(parsed.googleImport),
     };
@@ -77,6 +94,7 @@ function readBuildInfo(labDir = __dirname) {
   const hasGoogle = fs.existsSync(path.join(labDir, 'google-oauth-client.json'));
   const hasLinuxServer = fs.existsSync(path.join(labDir, 'linux-server.json'));
   const hasWsl = fs.existsSync(path.join(labDir, 'wsl-nat.cjs'));
+  const ssh = process.platform === 'linux' ? true : hasLinuxServer;
   return {
     labVersion: '0.0.0',
     antigravityVersion: null,
@@ -85,10 +103,30 @@ function readBuildInfo(labDir = __dirname) {
     electronVersion: null,
     zh: hasZh,
     powertools: hasPowertools,
-    ssh: process.platform === 'linux' ? true : hasLinuxServer,
+    ssh,
+    sshArches: ssh ? null : [],
     wsl: hasWsl,
     googleImport: hasGoogle,
   };
+}
+
+function resolveInstalledSshArches(buildInfo, labDir) {
+  if (!buildInfo?.ssh) return [];
+  if (Array.isArray(buildInfo.sshArches)) return normalizeSshArches(buildInfo.sshArches);
+  const metadata = readJsonSafe(path.join(labDir, 'linux-server.json'));
+  const arches = new Set();
+  if (metadata?.servers && typeof metadata.servers === 'object') {
+    for (const arch of Object.keys(metadata.servers)) {
+      if (arch === 'x64' || arch === 'arm64') arches.add(arch);
+    }
+  } else if (metadata?.file) {
+    arches.add('x64');
+  }
+  if (buildInfo.platform === 'linux' && (buildInfo.arch === 'x64' || buildInfo.arch === 'arm64')) {
+    arches.add(buildInfo.arch);
+  }
+  if (arches.size === 0) return null;
+  return ['x64', 'arm64'].filter(arch => arches.has(arch));
 }
 
 function detectTargetPath({ platform = process.platform, appPath, execPath = process.execPath } = {}) {
@@ -218,6 +256,21 @@ function detectBinaryArch(filePath, platform) {
   }
 }
 
+const LINUX_EXECUTABLES = ['antigravity-app', 'antigravity'];
+
+function desktopExecutable(directory, platform) {
+  const names = platform === 'win32' ? ['Antigravity.exe'] : LINUX_EXECUTABLES;
+  for (const name of names) {
+    const file = path.join(directory, name);
+    try {
+      if (rawFs.statSync(file).isFile()) return file;
+    } catch {
+      // An incomplete installation may contain a broken link during an update.
+    }
+  }
+  return null;
+}
+
 async function inspectOfficialSource(candidate, platform = process.platform) {
   if (!candidate || typeof candidate !== 'string') return null;
   const resolved = path.resolve(candidate);
@@ -232,11 +285,12 @@ async function inspectOfficialSource(candidate, platform = process.platform) {
     const arch = detectBinaryArch(server, platform);
     return arch ? { path: resolved, version: info.version, arch } : null;
   }
-  const exe = path.join(resolved, platform === 'win32' ? 'Antigravity.exe' : 'antigravity');
+  const exe = desktopExecutable(resolved, platform);
+  if (!exe) return null;
   const resources = path.join(resolved, 'resources');
   const asar = path.join(resources, 'app.asar');
   const server = path.join(resources, 'bin', platform === 'win32' ? 'language_server.exe' : 'language_server');
-  if (!fs.existsSync(exe) || !rawFs.existsSync(asar) || !fs.existsSync(server)) return null;
+  if (!rawFs.existsSync(asar) || !fs.existsSync(server)) return null;
   const version = readAsarPackageVersion(asar);
   if (!version) return null;
   const arch = detectBinaryArch(server, platform);
@@ -258,8 +312,9 @@ function sourceCandidates({ savedSourcePath, platform = process.platform, env = 
   } else {
     const searchPath = (env.PATH || '').split(path.delimiter).filter(Boolean);
     for (const dir of searchPath) {
-      const bin = path.join(dir, 'antigravity');
-      if (fs.existsSync(bin)) {
+      for (const name of LINUX_EXECUTABLES) {
+        const bin = path.join(dir, name);
+        if (!fs.existsSync(bin)) continue;
         try { candidates.push(path.dirname(fs.realpathSync(bin))); } catch { candidates.push(dir); }
       }
     }
@@ -324,7 +379,8 @@ function fingerprintOfficialSource(sourcePath, platform = process.platform, expe
     if (!asarVersion || (expectedVersion && asarVersion !== expectedVersion)) return null;
     return `${asarVersion}|${plistTok}|${asarTok}|${serverTok}|${statToken(unpacked, true)}`;
   }
-  const exe = path.join(resolved, platform === 'win32' ? 'Antigravity.exe' : 'antigravity');
+  const exe = desktopExecutable(resolved, platform);
+  if (!exe) return null;
   const resources = path.join(resolved, 'resources');
   const asar = path.join(resources, 'app.asar');
   const unpacked = path.join(resources, 'app.asar.unpacked');
@@ -358,14 +414,43 @@ async function launchOfficialSource(sourcePath, platform = process.platform, { r
 }
 
 function requiredLinuxServerArches(buildInfo, labDir, release = null, targetVersion = null, wslArch = buildInfo.arch) {
+  if (!buildInfo.ssh && !(buildInfo.platform === 'win32' && buildInfo.wsl)) return [];
+  if (Array.isArray(buildInfo.sshArches)) {
+    const arches = new Set(buildInfo.ssh ? normalizeSshArches(buildInfo.sshArches) : []);
+    if (buildInfo.platform === 'win32' && buildInfo.wsl) {
+      arches.add(wslArch === 'arm64' ? 'arm64' : 'x64');
+    }
+    if (buildInfo.platform === 'linux' && (buildInfo.arch === 'x64' || buildInfo.arch === 'arm64')) {
+      arches.delete(buildInfo.arch);
+    }
+    return ['x64', 'arm64'].filter(arch => arches.has(arch));
+  }
   const metadata = readJsonSafe(path.join(labDir, 'linux-server.json'));
   let installedArches = [];
   if (metadata?.servers && typeof metadata.servers === 'object') installedArches = Object.keys(metadata.servers);
   else if (metadata?.file) installedArches = ['x64'];
-  if (!buildInfo.ssh && !(buildInfo.platform === 'win32' && buildInfo.wsl)) return [];
+  const componentMode = Boolean(release?.components);
   if (buildInfo.platform === 'linux') {
     const other = buildInfo.arch === 'arm64' ? 'x64' : 'arm64';
+    if (componentMode) return installedArches.includes(other) ? [other] : [];
     return installedArches.includes(other) || releaseHasLinuxServer(release, other, targetVersion) ? [other] : [];
+  }
+  if (componentMode) {
+    const nativeWsl = wslArch === 'arm64' ? 'arm64' : 'x64';
+    if (buildInfo.platform === 'win32' && !buildInfo.ssh && buildInfo.wsl) {
+      return [nativeWsl];
+    }
+    const arches = new Set();
+    for (const arch of installedArches) {
+      if (arch === 'x64' || arch === 'arm64') arches.add(arch);
+    }
+    if (buildInfo.platform === 'win32' && buildInfo.wsl) arches.add(nativeWsl);
+    if (arches.size === 0) {
+      if (releaseHasLinuxServer(release, 'x64', targetVersion)) arches.add('x64');
+      else if (releaseHasLinuxServer(release, 'arm64', targetVersion)) arches.add('arm64');
+      else arches.add('x64');
+    }
+    return [...arches];
   }
   const arches = new Set();
   if (buildInfo.platform === 'win32' && buildInfo.wsl) {
@@ -574,6 +659,7 @@ module.exports = {
   readStagedBuildInfo,
   readUpdaterPrefs,
   requiredLinuxServerArches,
+  resolveInstalledSshArches,
   sourceCandidates,
   writeUpdaterPrefs,
 };

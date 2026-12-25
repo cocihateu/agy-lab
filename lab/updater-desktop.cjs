@@ -4,11 +4,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const {
+  compareVersions,
   evaluateDesktopUpdate,
   fetchLatestRelease,
   fetchUpstreamNotice,
   releaseHasLinuxServer,
 } = require('./update-core.cjs');
+const { hasAnyComponentLinuxServer, latestComponentLinuxServerVersion } = require('./updater-components.cjs');
 const {
   canWriteTarget,
   createCachedLinuxServerFinder,
@@ -23,6 +25,7 @@ const {
   readBuildInfo,
   readUpdaterPrefs,
   requiredLinuxServerArches,
+  resolveInstalledSshArches,
   writeUpdaterPrefs,
 } = require('./updater-source.cjs');
 const {
@@ -31,6 +34,7 @@ const {
   OFFICIAL_WATCH_TIMEOUT_MS,
   createOfficialSourceWatcher,
 } = require('./updater-watch.cjs');
+const { createUpdaterNetwork, isUpdateNetworkError } = require('./updater-network.cjs');
 const { resolveProxyForUrl } = require('./proxy-transport.cjs');
 const {
   consumeSwapResult,
@@ -75,6 +79,7 @@ function createDesktopUpdater(deps) {
     initialDelayMs = INITIAL_CHECK_DELAY_MS,
     checkIntervalMs = CHECK_INTERVAL_MS,
     buildRunner = runUpdateBuild,
+    linuxServerHashes = null,
     pythonEnsurer = ensurePython,
     zipExtractor = extractZipSafely,
     sourceFinder = findLocalSource,
@@ -108,6 +113,7 @@ function createDesktopUpdater(deps) {
   const canLaunchOfficial = platform === 'darwin';
   const prepareBuild = createDesktopBuildRunner({
     platform, labDir, fetchImpl, allowLoopback, pythonEnsurer, zipExtractor, resolveProxy, buildRunner, targetWriteCheck,
+    ...(linuxServerHashes ? { linuxServerHashes } : {}),
   });
   const officialWatcher = createOfficialSourceWatcher({
     platform,
@@ -139,16 +145,22 @@ function createDesktopUpdater(deps) {
         await cachedServerFinder(cacheDirectory(), targetVersion, arch) ? arch : null))).filter(Boolean)
       : [];
     const missingArches = neededArches.filter(arch => !cachedLinuxServerArches.includes(arch));
-    const hasManifestServers = Boolean(release?.sshServerVersion || release?.sshServerArm64Version);
+    const hasManifestServers = Boolean(
+      release?.sshServerVersion || release?.sshServerArm64Version || hasAnyComponentLinuxServer(release),
+    );
     // Lite suffices when the release cannot supply any uncached desired architecture.
     const hasCachedLinuxServer = Boolean(
       localSource && neededArches.length > 0 &&
       missingArches.every(arch => hasManifestServers && !releaseHasLinuxServer(release, arch, localSource.version)),
     );
     const hasLocalGoogleOAuth = fs.existsSync(path.join(labDir, 'google-oauth-client.json'));
+    const installedSshArches = Array.isArray(buildInfo.sshArches)
+      ? buildInfo.sshArches
+      : (release.components ? resolveInstalledSshArches(buildInfo, labDir) : null);
     const evaluation = evaluateDesktopUpdate({
       buildInfo, release, localSource, hasCachedLinuxServer, cachedLinuxServerArches,
-      hasLocalGoogleOAuth, needsCompanionLinuxServer, wslArch,
+      hasLocalGoogleOAuth, needsCompanionLinuxServer, neededLinuxServerArches: neededArches,
+      sshArches: installedSshArches, wslArch,
     });
     return { ...evaluation, buildInfo, localSource };
   }
@@ -191,7 +203,7 @@ function createDesktopUpdater(deps) {
       }
       return activeOperation?.promise || cancelPrompt;
     }
-    const operation = { isBackgroundCheck };
+    const operation = { isBackgroundCheck, network: deps.updateNetwork?.() };
     activeOperation = operation;
     operation.promise = Promise.resolve().then(run).catch(async error => {
       console.error('[agy-lab:updater] 更新操作失败:', error.message);
@@ -300,16 +312,27 @@ function createDesktopUpdater(deps) {
     return runCheck({ isManual });
   }
 
+  async function retryWithSystem(error) {
+    const network = activeOperation?.network;
+    if (!network?.retrySystem || activeOperation.isBackgroundCheck || !isUpdateNetworkError(error)) return;
+    if (!await dialogs.promptSystemRetry(error.message)) return false;
+    activeOperation.network = network.retrySystem();
+    return true;
+  }
+
   async function runCheck({ isManual, allowSourcePickRetry = true }) {
     const prev = hostGetLastState();
+    let checkingRelease = true;
     try {
       const userData = getUserData();
       const prefs = readUpdaterPrefs(userData);
       emitState({ type: UpdateState.CheckingForUpdates });
       const includePrerelease = process.env.AGY_LAB_UPDATE_PRERELEASE === '1' || Boolean(prefs.includePrerelease);
       const release = await fetchLatestRelease({
-        fetchImpl, manifestUrl, apiUrl, releasesListUrl, includePrerelease, allowLoopback,
+        fetchImpl: activeOperation.network?.fetchImpl ?? fetchImpl,
+        manifestUrl, apiUrl, releasesListUrl, includePrerelease, allowLoopback,
       });
+      checkingRelease = false;
       const buildInfo = readBuildInfo(labDir);
       const localSource = await sourceFinder({
         savedSourcePath: prefs.sourcePath,
@@ -362,12 +385,16 @@ function createDesktopUpdater(deps) {
       console.error('[agy-lab:updater] 检查更新失败:', error.message);
       emitState(prev?.type === UpdateState.Downloaded ? prev : { type: UpdateState.Idle });
       if (isManual && !headlessMode) {
-        let message = error.message;
-        if (/尚未发布 AGY Lab 版本（HTTP 404）/.test(message)) {
-          const upstream = await fetchUpstreamNotice({ currentVersion: getAppVersion(), fetchImpl });
-          if (upstream?.hint) message = `${message}\n${upstream.hint}`;
+        const retry = checkingRelease ? await retryWithSystem(error) : undefined;
+        if (retry) return runCheck({ isManual, allowSourcePickRetry });
+        if (retry === undefined) {
+          let message = error.message;
+          if (/尚未发布 AGY Lab 版本（HTTP 404）/.test(message)) {
+            const upstream = await fetchUpstreamNotice({ currentVersion: getAppVersion(), fetchImpl });
+            if (upstream?.hint) message = `${message}\n${upstream.hint}`;
+          }
+          await dialogs.showCheckError(message);
         }
-        await dialogs.showCheckError(message);
       }
       return null;
     }
@@ -421,10 +448,20 @@ function createDesktopUpdater(deps) {
       return;
     }
     if (evaluation.sshServerMismatch) {
-      const bundledVersion = release.sshServerVersion || release.sshServerArm64Version;
-      const detail = evaluation.wslArch
+      const bundledVersion = release.sshServerVersion || release.sshServerArm64Version ||
+        latestComponentLinuxServerVersion(release, null, compareVersions);
+      const missingArches = Array.isArray(evaluation.missingLinuxServerArches)
+        ? evaluation.missingLinuxServerArches
+        : [];
+      const missingNote = missingArches.length > 0 ? `（缺少 ${missingArches.map(arch => `Linux ${arch}`).join('、')}）` : '';
+      const missingWsl = Boolean(
+        evaluation.wslArch && (missingArches.length === 0 || missingArches.includes(evaluation.wslArch)),
+      );
+      const detail = missingWsl
         ? `缺少与本机原版 ${evaluation.targetAg} 匹配的 Linux ${evaluation.wslArch} 语言服务，无法保留 WSL。请前往发布页手动安装。`
-        : `当前发布包内置的 Linux 语言服务为 ${bundledVersion}，与本机原版 ${evaluation.targetAg} 不匹配。请先更新原版 Antigravity，或前往发布页手动安装。`;
+        : (missingArches.length > 0
+          ? `当前发布包未提供与本机原版 ${evaluation.targetAg} 匹配的${missingNote}语言服务，无法保留现有 SSH 架构配置。请先更新原版 Antigravity，或前往发布页手动安装。`
+          : `当前发布包内置的 Linux 语言服务为 ${bundledVersion}，与本机原版 ${evaluation.targetAg} 不匹配。请先更新原版 Antigravity，或前往发布页手动安装。`);
       await dialogs.showManualRequired(release, detail);
       return;
     }
@@ -456,7 +493,7 @@ function createDesktopUpdater(deps) {
       emitState({ type: UpdateState.Downloading, update: { version: versionLabel } });
       try {
         staged = await prepareBuild({
-          evaluation, target, useZh, usePowertools, controller,
+          evaluation, target, useZh, usePowertools, controller, network: activeOperation.network,
           userData: getUserData(), cacheDir: cacheDirectory(),
           onLogOpened: file => { logPath = file; },
           onBuilding: () => emitState({ type: UpdateState.Updating, update: { version: versionLabel } }),
@@ -486,11 +523,16 @@ function createDesktopUpdater(deps) {
       if (staged) removeIfExists(staged.stagingRoot);
       emitAvailable(evaluation);
       if (controller.signal.reason?.name === 'AbortError') return false;
-      if (useZh && /not compatible with the Chinese UI/i.test(error.message)) {
+      if (useZh && /not compatible with the Chinese UI|未内置中文界面资源/i.test(error.message)) {
         return dialogs.promptZhIncompatible(evaluation);
       }
-      if (usePowertools && /not compatible with Agy Powertools/i.test(error.message)) {
+      if (usePowertools && /not compatible with Agy Powertools|未内置 Agy Powertools 资源/i.test(error.message)) {
         return dialogs.promptPowertoolsIncompatible(evaluation);
+      }
+      const retry = await retryWithSystem(error);
+      if (retry === false) return false;
+      if (retry) {
+        return runDownloadAndBuild({ evaluation, target, useZh, usePowertools });
       }
       console.error('[agy-lab:updater] 更新失败:', error.message);
       await dialogs.showBuildError(error.message, logPath);
@@ -662,7 +704,7 @@ function createDesktopUpdater(deps) {
 let desktopSingleton;
 function getDesktopSingleton() {
   if (desktopSingleton) return desktopSingleton;
-  const { app, dialog, Menu, net, shell } = require('electron');
+  const { app, dialog, Menu, net, session, shell } = require('electron');
   const getParentWindow = () => {
     try {
       const { getFocusedHubWindow, getHubWindows } = require('../utils');
@@ -681,6 +723,7 @@ function getDesktopSingleton() {
         require('../utils').setShowQuitConfirmation?.(false);
       } catch { /* ignore */ }
     },
+    updateNetwork: createUpdaterNetwork(net, session, require('./proxy-desktop.cjs').customProxy),
     fetchImpl: createElectronFetch(net),
     resolveProxy: resolveProxyForUrl,
     syncMenu: ({ label, enabled }) => {

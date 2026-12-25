@@ -22,7 +22,7 @@ const { enablePowertools } = require('../lab/powertools.cjs');
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const STAGED_POWERTOOLS = path.join(PROJECT_ROOT, 'build', 'source', 'agy-powertools');
 
-const POWERTOOLS_VERSIONS = ['2.20.9', '2.20.5', '2.20.3'];
+const POWERTOOLS_VERSIONS = ['2.20.21', '2.20.9', '2.20.5', '2.20.3'];
 const GENERIC_POWERTOOLS_VERSION = (() => {
   const manifest = path.join(STAGED_POWERTOOLS, 'package.json');
   try {
@@ -285,20 +285,6 @@ test('powertools-electron scopes strictly to default-session loopback HTTP or HT
   bridge.dispose();
 });
 
-test('enablePowertools refuses to activate alongside zh-runtime.js', t => {
-  const dir = makeTempDir(t);
-  const ptDir = path.join(dir, 'powertools');
-  fs.mkdirSync(path.join(ptDir, 'lib'), { recursive: true });
-  fs.writeFileSync(path.join(ptDir, 'lib', 'native-host.mjs'), 'export function startNativeIntegration() {}\n');
-  const zhFile = path.join(dir, 'zh-runtime.js');
-  fs.writeFileSync(zhFile, '// zh\n');
-
-  const app = new EventEmitter();
-  const ipcMain = new EventEmitter();
-  const started = enablePowertools(app, { defaultSession: {} }, ipcMain, { powertoolsDir: ptDir, zhFile });
-  assert.equal(started, false);
-});
-
 test('build-time scope bridge leaves older bundles unchanged and dispatches strict-mode function hooks', async () => {
   const { injectScopeBridge } = await import('../scripts/powertools_scope_bridge.mjs');
   const legacy = 'var example = () => 42;\n';
@@ -318,6 +304,20 @@ test('build-time scope bridge leaves older bundles unchanged and dispatches stri
   assert.deepEqual([context.callPlanner(3), context.callSegment(3), context.callMenu(3, 4), context.callSidebar(3)],
     [6, 4, 12, 2]);
   assert.equal(context.__agyScopeExports.planner, context.__agyScopeOriginals.planner);
+
+  // Writable var/let hooks (as declared by Antigravity 2.41+ convActions) are wrapped; const bindings are rejected.
+  const convActionsBody = 'var Q_=(a,b)=>{return {forceStopCascadeTree:1,deleteCascadeTrajectory:1,handleMarkAsRead:1,handleMarkAsUnread:1,handleUnpin:1,onRenameClick:1};}; globalThis.callConvActions=()=>Q_(0,0);';
+  const varHookSource = CLOSED_RENDERER.replace(/if\(true\)[\s\S]*?\n\}\)\.call\(this\);$/, (tail) => convActionsBody + '\n' + tail);
+  const varInjected = injectScopeBridge(varHookSource);
+  assert.match(varInjected, /__agyBridgeHooks\["Q_"\]/);
+  const varCtx = vm.createContext({ console });
+  varCtx.globalThis = varCtx;
+  vm.runInContext(varInjected, varCtx);
+  assert.equal(varCtx.callConvActions().handleUnpin, 1);
+  varCtx.__agyScopeHooks.Q_ = () => ({ wrapped: true });
+  assert.equal(varCtx.callConvActions().wrapped, true);
+  const constHookSource = varHookSource.replace('var Q_=', 'const Q_=');
+  assert.throws(() => injectScopeBridge(constHookSource), /not a writable top-level binding/);
 });
 
 test('powertools_bundle rejects an incompatible renderer missing required markers', async t => {
@@ -336,6 +336,7 @@ test('powertools_bundle rejects an incompatible renderer missing required marker
 });
 
 const SPEED_LABELS = [
+  ['2.20.21', "'data-agy-reserve': FOOTER_LABEL_RESERVE.speed }, footerTpsText(liveSpeed)"],
   ['2.20.9', "'data-agy-reserve': FOOTER_LABEL_RESERVE.speed }, footerTpsText(liveSpeed)"],
   ['2.20.5', "'data-agy-reserve': FOOTER_LABEL_RESERVE.speed }, footerTpsText(liveSpeed)"],
   ['2.20.3', "}, `${liveSpeed} tok/s`)"],
@@ -406,6 +407,8 @@ async function checkBundledIsolation(t, stagedDir) {
   assert.match(panelsSrc, /function LabChatgptAccountsHost\(/);
   assert.match(panelsSrc, /function LabModelsHost\(/);
   assert.match(panelsSrc, /function LabEnvHost\(/);
+  assert.match(panelsSrc, /function LabSubagentModelsHost\(/);
+  assert.match(panelsSrc, /id:'lab-subagent-models'/);
   assert.match(panelsSrc, /pricing\.setOverride/);
   assert.match(panelsSrc, /pricing\.resetOverride/);
   assert.match(panelsSrc, /agy-price-add/);
@@ -1374,6 +1377,8 @@ test('bundled Powertools recognizes AGY Lab external models across overview, quo
   const { estimateCacheSavingsUsd } = await importLib('pricing.mjs');
   assert.equal(estimateCacheSavingsUsd([{ model: 'deepseek-flash · api.deepseek.com (High)', timestampMs: peakNormalMonday, cacheReadTokens: 1e6 }], rates, { pricingMode: 'standard' }), 0.3 - 0.006);
   assert.equal(estimateCacheSavingsUsd([{ model: 'deepseek-flash · api.deepseek.com (High)', timestampMs: offPeakWeekendSat, cacheReadTokens: 1e6 }], rates, { pricingMode: 'standard' }), 0.15 - 0.003);
+  assert.equal(estimateCacheSavingsUsd([{ model: 'Gemini Neon (High)', cacheReadTokens: 1e6 }], rates, { pricingMode: 'standard' }), 3 - 0.15);
+  assert.equal(estimateCost({ model: 'Gemini 4 Neon (High)', inputTokens: 1e6, cacheReadTokens: 0, outputTokens: 0 }, [{ model: 'gemini-neon', input: 3, cache: 0.15, output: 15 }], { pricingMode: 'standard' }), 3);
   pricingStore.setOverride({ model: 'deepseek-flash', input: 0.9, output: 2.1, cache: 0.09 });
   for (const ts of [peakNormalMonday, offPeakWeekendSat]) {
     assert.equal(estimateCost({ model: 'deepseek-flash · api.deepseek.com (High)', timestampMs: ts, inputTokens: 1e6, cacheReadTokens: 0, outputTokens: 1e6 }, pricingStore.get().rates, { pricingMode: 'standard' }), 3);
@@ -1391,6 +1396,17 @@ test('bundled Powertools recognizes AGY Lab external models across overview, quo
     'Orchestrator (Gemini Helium)',
   ]) {
     assert.equal(estimateCost({ model, inputTokens: 1e6, cacheReadTokens: 1e6, outputTokens: 1e6 }, rates, { pricingMode: 'standard' }), 1.5 + 0.075 + 7.5, model);
+  }
+  for (const [model, [input, cache, output]] of [
+    ['Gemini Neon (High)', [3, 0.15, 15]],
+    ['Gemini Neon (XHigh)', [3, 0.15, 15]],
+    ['google/gemini-neon · openrouter.ai (High)', [3, 0.15, 15]],
+    ['gemini-neon-001 · generativelanguage.googleapis.com (High)', [3, 0.15, 15]],
+    ['Gemini Carbon (Medium)', [4, 0.2, 20]],
+    ['Gemini Hydrogen (High)', [1.5, 0.075, 7.5]],
+    ['Gemini Argon (Low)', [4, 0.2, 20]],
+  ]) {
+    assert.equal(estimateCost({ model, inputTokens: 1e6, cacheReadTokens: 1e6, outputTokens: 1e6 }, rates, { pricingMode: 'standard' }), input + cache + output, model);
   }
   assert.equal(shortModelName('Gemini Helium (High)'), 'Helium');
   assert.equal(shortSubagentModel('Gemini Helium (Minimal)'), 'Helium');
@@ -1418,6 +1434,16 @@ test('bundled Powertools recognizes AGY Lab external models across overview, quo
 
   // Manual overrides: persist across reloads & pricing.refresh(), isolate by provider+speed, support custom unpriced models.
   const prevRatesRef = pricingStore.get().rates;
+  pricingStore.setOverride({ model: 'gemini-4-neon', input: 3.5, output: 18, cache: 0.2 });
+  assert.equal(estimateCost({ model: 'Gemini Neon (High)', inputTokens: 1e6, cacheReadTokens: 0, outputTokens: 0 }, pricingStore.get().rates, { pricingMode: 'standard' }), 3.5);
+  pricingStore.resetOverride({ model: 'gemini-4-neon' });
+  pricingStore.setOverride({ model: 'gemini-neon', input: 3.2, output: 16, cache: 0.16 });
+  const neonAliasCustom = pricingStore.get().rates.find(r => r.custom && r.overrideKey === 'gemini-neon');
+  assert.equal(neonAliasCustom?.hasDefault, true);
+  assert.equal(estimateCost({ model: 'Gemini Neon (High)', inputTokens: 1e6, cacheReadTokens: 0, outputTokens: 0 }, pricingStore.get().rates, { pricingMode: 'standard' }), 3.2);
+  assert.equal(estimateCost({ model: 'Gemini 4 Neon (High)', inputTokens: 1e6, cacheReadTokens: 0, outputTokens: 0 }, pricingStore.get().rates, { pricingMode: 'standard' }), 3.2);
+  pricingStore.resetOverride({ model: 'gemini-neon' });
+  assert.equal(estimateCost({ model: 'Gemini Neon (High)', inputTokens: 1e6, cacheReadTokens: 0, outputTokens: 0 }, pricingStore.get().rates, { pricingMode: 'standard' }), 3);
   pricingStore.setOverride({ model: 'gemini-4-neon', input: 3.5, output: 18, cache: 0.2 });
   pricingStore.setOverride({ model: 'gpt-6.2-sol · ChatGPT 订阅 Fast', input: 5, output: 25, cache: 0.3, cacheWrite: 6 });
   pricingStore.setOverride({ model: 'my-local-model · 127.0.0.1:8000', input: 0.5, output: 1.5, cache: null });
@@ -1602,4 +1628,53 @@ test('bundled Powertools recognizes AGY Lab external models across overview, quo
   const { resolveSystemLocale } = require('../lab/powertools.cjs');
   assert.equal(resolveSystemLocale({ getPreferredSystemLanguages: () => ['C.UTF-8', 'C'], getLocale: () => 'zh-CN' }), 'zh-CN');
   assert.equal(resolveSystemLocale({ getPreferredSystemLanguages: () => ['zh-Hans-CN', 'en-CN'], getLocale: () => 'en-US' }), 'zh-Hans-CN');
+});
+
+test('bundled Powertools 2.20.21 includes approved new features within Lab risk boundaries and rebrands UI to AGY Lab', async t => {
+  const source = stagedPowertoolsFor('2.20.21');
+  if (!source) return t.skip('Powertools 2.20.21 source is not staged locally');
+  const dir = makeTempDir(t);
+  const fakeRenderer = path.join(dir, 'renderer.js');
+  fs.writeFileSync(fakeRenderer, CLOSED_RENDERER);
+  const bundledDir = path.join(dir, 'bundle');
+  const { bundlePowertools } = await import(pathToFileURL(path.join(PROJECT_ROOT, 'scripts', 'powertools_bundle.mjs')).href);
+  const { version } = await bundlePowertools(source, fakeRenderer, bundledDir);
+  assert.equal(version, '2.20.21');
+  const libDir = path.join(bundledDir, 'lib');
+
+  // v2.20.21 features: sidebarHideLocalMachine, confirmArchive, contextLimit 400K, remote-trajectory telemetry.
+  const remoteTrajectory = path.join(libDir, 'remote-trajectory.mjs');
+  assert.ok(fs.existsSync(remoteTrajectory), 'remote-trajectory.mjs must be bundled for 2.20.21');
+  const rtMod = await import(`${pathToFileURL(remoteTrajectory).href}?t=${Date.now()}`);
+  assert.equal(rtMod.isRemoteControlConversationId('rc~build~123'), true);
+  assert.equal(rtMod.isRemoteControlConversationId('conv-123'), false);
+
+  const dataDir = path.join(dir, 'data');
+  const prevPaths = globalThis.__agyLabPowertoolsPaths;
+  globalThis.__agyLabPowertoolsPaths = { dataDir };
+  t.after(() => {
+    if (prevPaths === undefined) delete globalThis.__agyLabPowertoolsPaths;
+    else globalThis.__agyLabPowertoolsPaths = prevPaths;
+  });
+  const { normalizeSettings } = await import(`${pathToFileURL(path.join(libDir, 'settings.mjs')).href}?t=${Date.now()}`);
+  const defaults = normalizeSettings({});
+  assert.equal(defaults.sidebarHideLocalMachine, false, 'sidebarHideLocalMachine must default off');
+  assert.equal(defaults.confirmArchive, false, 'confirmArchive must default off');
+  assert.equal(normalizeSettings({ sidebarHideLocalMachine: true }).sidebarHideLocalMachine, true);
+  assert.equal(normalizeSettings({ confirmArchive: true }).confirmArchive, true);
+  assert.equal(normalizeSettings({ contextLimit: 400000 }).contextLimit, 0, 'unmigrated 400K contextLimit must reset to 0 in Lab');
+  assert.equal(normalizeSettings({ contextLimit: 400000, labRiskyMigrated: true }).contextLimit, 400000, '400K option must remain available after explicit opt-in');
+
+  // AGY Lab rebranding: UI labels render AGY Lab when __agyLabManaged is true, while About() keeps MIT attribution.
+  const panels = fs.readFileSync(path.join(libDir, 'native-panels.js'), 'utf8');
+  const ui = fs.readFileSync(path.join(libDir, 'native-ui.js'), 'utf8');
+  assert.doesNotThrow(() => new vm.Script(panels, { filename: 'native-panels.js' }));
+  assert.doesNotThrow(() => new vm.Script(ui, { filename: 'native-ui.js' }));
+  assert.ok(panels.includes("globalThis.__agyLabManaged?'AGY Lab':'Powertools'"), 'sidebar/header/title must render AGY Lab');
+  assert.ok(panels.includes("globalThis.__agyLabManaged?text('AGY Lab 快捷概览','AGY Lab quick overview')"), 'quick overview trigger must render AGY Lab');
+  assert.ok(panels.includes("globalThis.__agyLabManaged?text('AGY Lab 状态提醒','AGY Lab status alert')"), 'status alert must render AGY Lab');
+  assert.ok(ui.includes("(${globalThis.__agyLabManaged?'AGY Lab':'Powertools'})"), 'fork/response actions must render AGY Lab');
+  assert.ok(panels.includes('data-testid":"agy-project-link"') || panels.includes("'data-testid':'agy-project-link'"), 'About() must keep upstream project link');
+  assert.ok(panels.includes("'data-testid':'agy-about-version'"), 'About() must keep upstream version display');
+  assert.ok(panels.includes('Agy Powertools（MIT 许可）') && panels.includes('Agy Powertools (MIT License)'), 'About() must retain MIT license attribution');
 });

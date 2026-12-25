@@ -4,10 +4,10 @@
 
 ## Settings Entry Points
 
-| Task | Default English / Chinese UI | Agy Powertools |
+| Task | Default Native UI | AGY Lab enhanced UI |
 | --- | --- | --- |
-| Accounts, quota, adding and testing models | Sidebar **AGY Lab** (below **Customizations**) → **Accounts & Models** | **Powertools → Accounts & Models** |
-| Proxy, conversation/project & MCP sync, diagnostics, updates | Sidebar **AGY Lab → Environment & Tools** | **Powertools → Settings → AGY Lab** |
+| Accounts, quota, adding and testing models | Sidebar **AGY Lab** (below **Customizations**) → **Accounts & Models** | **AGY Lab → Accounts & Models** |
+| Proxy, subagent model policy, conversation/project & MCP sync, diagnostics, updates | Sidebar **AGY Lab → Environment & Tools** | **AGY Lab → Settings → AGY Lab** |
 
 You can also open **Accounts & Model Connections…** (*账号与模型连接…*) from the AGY Lab menu, the Windows/Linux system tray, or the Linux application launcher context menu.
 
@@ -25,7 +25,7 @@ You can also open **Accounts & Model Connections…** (*账号与模型连接…
    - **ChatGPT Subscription (Experimental)**: Click **Sign in with ChatGPT**, approve authorization and subscription sharing in your browser, then click **Fetch models** in the same section. Availability depends on account eligibility, authorization, and server support; uses shared subscription quota and never automatically falls back to API billing.
 3. Select models, click **Add selected** (*添加所选模型*), and **restart Lab** (adding or removing connections requires a restart). Models and reasoning levels appear in the native model picker and **Settings → Models → Orchestrator Settings**.
 
-On desktop `2.38.0`–`2.40.0`, `2.41.1`–`2.41.2` or `2.42.0`, restart Lab after enabling **Gemini API Key** in Settings. GPT and other Lab models remain available for ordinary local chats. Gemini uses the key in Settings. Lab models use their own connections. Switch models within the same conversation to retain its context. MCP and shell tools keep the current project's configuration and permissions.
+On desktop `2.38.0`–`2.40.0`, `2.41.1`–`2.41.2`, `2.42.0` or `2.43.0`, restart Lab after enabling **Gemini API Key** in Settings. GPT and other Lab models remain available for ordinary local chats. Gemini uses the key in Settings. Lab models use their own connections. Switch models within the same conversation to retain its context. MCP and shell tools keep the current project's configuration and permissions.
 
 **Orchestrator with a Gemini API key (experimental)** lets you use Gemini or a Lab model in either role on the local desktop. For example, open **Orchestrator**, select Gemini or another Lab model under **Orchestrator Model**, then choose GPT under **Executor Model**. Each role uses its own connection’s credentials and quota. Orchestrator-only models are available for both roles. Execution uses the connection’s Orchestrator context setting.
 
@@ -58,6 +58,14 @@ New models start with all seven levels selected. Refreshing the model list prese
 - **Global Settings**: In account mode, open **Settings → Models → Orchestrator Settings**. Any native chat model available to your account and any added Lab model can serve as planner or executor. You can alternate between official and third-party models in the same session. File I/O, shell commands, and tool approvals remain handled by Antigravity.
 - **Per-Conversation Picker**: In the model picker's **Orchestrator** menu, pick **Orchestrator Model** (planner) and **Executor Model** (executor) independently for the current conversation. In custom mode, the composer button and menu row show `Planner / Executor` (hover for full names). Picked roles persist per conversation across reopens and restarts; unpicked roles and new conversations follow **Orchestrator Settings**. **Default (Gemini Pro)** resets both roles to official defaults. Lab holds sending with a notice if settings are still loading or a selected model is unavailable.
 - Orchestrator stores role choices as numbers. Lab assigns IDs in `M800–M1650`, keeps disabled variants’ IDs and avoids known official IDs. Picker choices take priority over execution contexts. When capacity runs out, each connection shows how many variants failed to load and how many lack some execution contexts. If you removed connections, hid levels or changed speeds in an older build, verify both saved roles after upgrading.
+- **Model Selector Display**: The composer trigger hides the provider suffix (keeping the full name in its hover tooltip). Dropdown rows and the Orchestrator submenu also omit the provider suffix when there is no name collision while attaching the full name as a tooltip, preserving canonical labels underneath for Powertools attribution and pricing.
+
+### Subagent Model Policy
+
+Configure globally allowed subagent models as needed under **Accounts & Models / Environment & Tools** (**AGY Lab → Environment & Tools** in native UI; **AGY Lab → Settings → AGY Lab** in Powertools mode).
+
+- Off by default, preserving standard subagent behavior. When enabled, select at least one model (grouped into Official, ChatGPT Subscription, and API Access, with filtering) or enable **Allow inherit parent model** (*允许跟随主代理 (inherit)*).
+- Saved to `subagent-models.json` in Lab’s data directory and applied immediately to subsequent requests at both request-build and experiment-flag layers without restarting Lab. Saved models that become unavailable show an **Unavailable** badge and are skipped on live requests until they return.
 
 ---
 
@@ -69,6 +77,7 @@ Both Google and ChatGPT support saving multiple accounts, with one active accoun
 
 - **Remember & Add**: Signing in through the main window marks that account as current. Clicking **Add Google Account** (*添加 Google 账号*) saves the current account and signs out the main window so you can sign in to another.
 - **Import RT / JSON** (Google Import build only): Paste or choose a file with a bare refresh token, a Cockpit-style email + RT entry, or a complete personal Antigravity backup (multi-account files allow per-account selection). Complete backups are verified via `access_token`; bare RTs or expired tokens are renewed with the same grant's RT and checked for email, client, `aicode` scope, and expiry. Importing encrypts and saves the account without switching.
+- **Renewal method**. Accounts signed in through the main window use the native service. Builds with Google import use the import OAuth client for imported accounts. For older accounts of unknown origin, an explicit `unauthorized_client` response triggers a native renewal attempt. Lab remembers a successful native renewal without requiring account removal.
 - **Background renewal**. Lab checks inactive accounts at startup, on wake and during use. It renews up to three at a time, starting with expired credentials and those closest to expiry. Renewal normally starts 15 minutes before expiry. If a renewed token has less than 30 minutes left, Lab waits until half that time has passed. Temporary failures retry after 30 seconds, then 1 minute, then 3 minutes and subsequently every 15 minutes. Revoked grants and missing desktop permissions pause automatic renewal across restarts. Sign in again or import a valid authorization.
 - **Switching**. Click **Switch** to retry manually. If the native service refreshes credentials in memory only, Lab verifies the email and allows switching back for 45 minutes. Switching reloads the main window. Accounts share local conversations. A failed renewal keeps the current account signed in.
 - **Quota & Removal**: The current account shows live quota; other accounts show their last recorded snapshot. **Remove** forgets the account locally without revoking Google authorization.
@@ -93,7 +102,7 @@ If your browser shows `3p_delegated_access_policy_denied`, your organization's a
 Open **Network Proxy** from [Settings Entry Points](#settings-entry-points):
 
 - **Desktop**: Follows the **system proxy** by default, or switch to **Direct** or an unauthenticated HTTP / HTTPS / SOCKS5 **Custom proxy** without needing TUN. Click **Apply & restart** to switch modes or **Redetect** after changing system proxy settings. Loopback stays direct, existing process proxy env vars take precedence, and proxy errors never silently fall back to direct. Does not modify OS, original app, or WSL/SSH remote language server proxy settings.
-- **PAC & Updater Limits**: The local language server requires static proxy settings and cannot execute per-destination PAC scripts (mismatched routes are reported instead of guessing one route). Desktop updater dependency downloads support only direct connections or a single plain HTTP proxy; SOCKS5, HTTPS proxy servers, or per-destination routes prompt for manual handling rather than silently going direct.
+- **PAC & Updater Limits**: The local language server requires static proxy settings and cannot execute per-destination PAC scripts (mismatched routes are reported instead of guessing one route). Desktop updater dependency downloads support only direct connections or a single plain HTTP proxy; if a manual update fails to connect through a Lab custom proxy or the build cannot use it, you can retry once using system settings (possibly direct). Background checks never switch automatically. Account and model proxy settings stay unchanged.
 - **Standalone CLI**: Reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` directly and ignores desktop Lab settings.
 
 ---
@@ -109,7 +118,7 @@ Open **Network Proxy** from [Settings Entry Points](#settings-entry-points):
 ### Plan-Mode Caching, Retries, and Inventory Fields
 
 - **Plan Mode & Prefix Caching**: Lab keeps instruction changes and tool restrictions at the turn where they took effect; unchanged rules between two edits appear once. Once both modes' tools are known, switching reuses the preceding prefix. Tool catalogs are isolated per conversation for all external models, with canonical JSON key ordering for tool arguments and results. Rewinds reuse the matching prefix; compaction rewriting the opening starts a new prefix.
-- **Tool Enforcement & Provider Details**: Official OpenAI Responses uses `allowed_tools`. Lab checks returned calls against the current tool list. Plan mode changes require an explicit offer. Valid calls in the same batch can proceed. When a compatible API or subscription uses a cached tool list and returns only unavailable calls, Lab can request a correction (once for subscriptions). In sessions without plan tools, small changes to Skills, plugins, or rules stay at the turn where they took effect; large non-plan rewrites rebuild the opening prompt. Third-party tool calls use placeholder signatures in session history while reasoning state stays local. Compatible Chat requests ask for streamed usage (including DeepSeek cache hits); xAI sends `x-grok-conv-id` per conversation.
+- **Tool Enforcement & Provider Details**: Official OpenAI Responses uses `allowed_tools`. Lab checks returned calls against the current tool list. Plan mode changes require an explicit offer. Valid calls in the same batch can proceed. When a compatible API or subscription uses a cached tool list and returns only unavailable calls, Lab can request a correction (once for subscriptions). In sessions without plan tools, small changes to Skills, plugins, or rules stay at the turn where they took effect; large non-plan rewrites rebuild the opening prompt. Third-party tool calls use placeholder signatures in session history while reasoning state stays local. Compatible Chat requests ask for streamed usage (including DeepSeek cache hits) and replay `reasoning_content` across tool continuations; xAI sends `x-grok-conv-id` per conversation. `recentCalls` also records redacted outbound wire prefix diagnostics (`prefixChanges`, `truncated`) without storing request bodies or auth headers.
 - **Test Calls & Best of N**: Sign-in and fetching models do not generate completions. **Test Chat** and speed tests each trigger 1 generation; **Test Tools** triggers 2 (call tool + read result), separate from the conversation inventory. With **Best of N** enabled, a single selected subscription model runs in every configured branch; subscriptions do not accept `max_output_tokens`, so host output caps cannot bound subscription usage (see [OpenAI subscription API limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)).
 - **Retries** allow up to five retries for definite delivery failures. Before Lab forwards any output, each generation has two retries for transient disconnects after possible delivery. An empty reply may use one of these retries. After output begins, Lab can signal the host to resubmit an interrupted request. Retries can consume allowance. Lab does not retry HTTP errors or user cancellations.
 - **Inventory fields** include `generations` for generation attempts including tool corrections, `postAttempts` for HTTP attempts including failed connections, and `usageReports` for attempts that returned usage. Output includes reasoning. Cache hit rates exclude `unreportedPromptTokens`, the known input without cache counts. A rate of `null` means no eligible sample.
@@ -153,38 +162,26 @@ Under **MCP & Plugins**, set **Global MCP with Original Antigravity** to **Share
 
 ## UI Modes and Optional Extensions
 
-Desktop installers and local builds offer three UI modes (**Standalone Chinese** and **Agy Powertools** are mutually exclusive):
+Desktop installers and local builds offer two UI modes:
 
 | UI Mode | Installer Option | Local Build Flag | Highlights |
 | --- | --- | --- | --- |
-| **Native UI** | Default (press Enter) | None | Original native UI |
-| **Standalone Chinese (`antigravity-zh`)** | Interactive choice | `--zh <dir>` | Lightweight Chinese UI translation only |
-| **Agy Powertools** | Interactive choice | `--powertools <dir>` | 13-language panels, compact layout, usage/speed dial, session branching, cost estimates |
+| **Native UI** | Default (press Enter) | None | Original native UI with built-in official 30-language i18n and automatic system language detection |
+| **AGY Lab enhanced UI** | Interactive choice | `--powertools <dir>` | Reuses official 30-language i18n (including System default) plus compact layout, usage/speed dial, session branching, cost estimates, etc. |
 
-### Standalone Chinese UI (`antigravity-zh`)
+### AGY Lab Enhanced UI
 
-Provided by [antigravity-zh](https://github.com/Fanch-hui/antigravity-zh) (MIT license) by the same author. One-click installers bundle its assets; for local builds, clone a trusted copy and pass `--zh`:
-
-```sh
-git clone https://github.com/Fanch-hui/antigravity-zh.git /path/to/antigravity-zh
-python3 scripts/build_app.py --source /Applications/Antigravity.app --zh /path/to/antigravity-zh
-```
-
-The build runs the localization compatibility check first and stops if unsupported (wait for `antigravity-zh` to support new Antigravity releases). The script runs only after the main UI loads, opens no debugging ports, and ignores built-in browser tabs; when upstream activates a built-in non-English UI language, the script automatically yields to avoid overriding it.
-
-### Agy Powertools Enhanced UI
-
-Integrates [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) (MIT license) for 13-language panels, compact layout, border beams, usage dashboard, session branching, and in-place message editing. One-click installers bundle verified sources; for local builds:
+Integrates [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) (MIT license) for official 30-language switching & auto-detection, compact layout, border beams, usage dashboard, session branching, and in-place message editing. Componentized installers download and verify the standalone Powertools component on demand (reusing verified local caches); for local builds:
 
 ```sh
-git clone --branch v2.20.3 https://github.com/WhiteBr1ck/agy-powertools.git /path/to/agy-powertools
+git clone --branch v2.20.21 https://github.com/WhiteBr1ck/agy-powertools.git /path/to/agy-powertools
 python3 scripts/build_app.py --source /Applications/Antigravity.app --powertools /path/to/agy-powertools
 ```
 
-- **Lab Isolation & Security**: Adapted at build time to an in-process Electron IPC bridge with **no CDP debugging port**, scoped strictly to default-session Hub windows (never built-in browser tabs) and isolated inside Lab's data directory (original `~/.gemini/antigravity`, `~/.codex`, and keychains are untouched). Upstream account switching, no-TUN relaunch, standalone launchers/updaters, original CLI & external ACP tracking, upstream SSH and multi-device sync, external subagent MCP, and companion plugins are disabled. Lab reads [SSH usage](remote.md#ssh-usage) via the connected language server. Lab's updater preserves the Powertools variant. When upstream activates a built-in non-English UI language, native host-UI translation automatically yields while Powertools keeps its own panel language setting.
+- **Lab Isolation & Security**: Adapted at build time to an in-process Electron IPC bridge with **no CDP debugging port**, scoped strictly to default-session Hub windows (never built-in browser tabs) and isolated inside Lab's data directory (original `~/.gemini/antigravity`, `~/.codex`, and keychains are untouched). Upstream account switching, no-TUN relaunch, standalone launchers/updaters, original CLI & external ACP tracking, upstream SSH and multi-device sync, external subagent MCP, and companion plugins are disabled. Lab reads [SSH usage](remote.md#ssh-usage) via the connected language server. Lab's updater preserves the Powertools variant. Powertools no longer overrides host DOM translation; its language selector directly uses the official 30-language controller and System default, staying in sync with official settings.
 - **Experimental & Risky (Off by Default)**: Stage updates, parallel search/read, context targets, background Google quota refresh & manual forced refresh, auto-allow permission prompts, side-question fork fallback for subagent sessions, local HTML previews, online translation (reasoning, activity summaries, sidebar titles) & AI assistance, local safety-check usage, and WebDAV sync are all off by default and opted in individually (local UI translation is unaffected). Custom AI provider and WebDAV credentials are encrypted via system secure storage and used only in the main process.
 - **Usage, Speed Dial & Indicator**: **Overview** separates Google subscription, ChatGPT subscription, and external model usage (weekly quota defaults to Google subscription); **Accounts & Models** shows each saved Google account's last active snapshot without refreshing inactive accounts in the background. Open the dial next to the composer for per-model generation speed and cache reuse, and **All** for subagent summary and context usage; external models distinguish tool prep, thinking, and generation. No separate side-panel extension is needed, and the native context/quota indicator is enabled by default (preserving manual opt-outs).
-- **Pricing Estimates (`Powertools → Pricing`)**: Switch between **Standard** and **API promo** rates matched to Standard / Fast / Ultra Fast tiers where available. Use **Edit price** or **Add model** (USD per million tokens, optional cache read/write prices; manual overrides take precedence) and **Reset to default** to revert. Estimates only—never affects connections, quotas, or provider bills.
+- **Pricing Estimates (`AGY Lab → Pricing`)**: Switch between **Standard** and **API promo** rates matched to Standard / Fast / Ultra Fast tiers where available. Use **Edit price** or **Add model** (USD per million tokens, optional cache read/write prices; manual overrides take precedence) and **Reset to default** to revert. Estimates only—never affects connections, quotas, or provider bills.
 
 ### Context & Usage Side-Panel Extension (`agy-context-speed`)
 
